@@ -541,6 +541,18 @@ fn collect_tree_identity_patterns(
         OCPTNode::Operator(op) => match &op.operator_type {
             OCPTOperatorType::IdentityRelation(rel) => {
                 let child = op.children.first();
+                if !matches!(
+                    rel.kind,
+                    IdentityRelationKind::Sync
+                        | IdentityRelationKind::ImpConcurrent
+                        | IdentityRelationKind::ImpOrdered
+                ) {
+                    if let Some(child) = child {
+                        collect_tree_identity_patterns(child, model_rel, acc);
+                    }
+                    return;
+                }
+
                 let activities = child.map(collect_activities).unwrap_or_default();
 
                 for a in &activities {
@@ -564,7 +576,7 @@ fn collect_tree_identity_patterns(
                                 }
 
                                 acc.insert((left.clone(), right.clone(), a.clone(), b.clone()));
-                                if rel.kind == IdentityRelationKind::Sync {
+                                if rel.kind.is_symmetric() {
                                     acc.insert((right.clone(), left.clone(), a.clone(), b.clone()));
                                 }
                             }

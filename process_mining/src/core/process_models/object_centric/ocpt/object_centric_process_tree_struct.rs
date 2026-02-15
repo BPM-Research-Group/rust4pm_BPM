@@ -195,10 +195,32 @@ impl OCPTNode {
 pub enum IdentityRelationKind {
     /// Symmetric identity relation between left and right object types.
     Sync,
+    /// Left object types synchronize with a subset of right object types.
+    SubsetSync,
+    /// Subset synchronization where right object types are partitioned.
+    SubsetSyncPartition,
+    /// Subset synchronization where right object types can overlap.
+    SubsetSyncOverlap,
     /// Implicitly concurrent identity relation.
     ImpConcurrent,
     /// Implicitly ordered identity relation.
     ImpOrdered,
+    /// Implication relation where the right side is implied in batches of size `k`.
+    ImpBatch(u32),
+    /// Identity relation where one source object can split into multiple targets.
+    ObjectSplit,
+    /// Identity relation where multiple source objects can merge into one target.
+    ObjectMerge,
+}
+
+impl IdentityRelationKind {
+    ///
+    /// Returns whether the relation semantics should be treated as symmetric during
+    /// identity-pattern extraction.
+    ///
+    pub fn is_symmetric(&self) -> bool {
+        matches!(self, Self::Sync)
+    }
 }
 
 ///
