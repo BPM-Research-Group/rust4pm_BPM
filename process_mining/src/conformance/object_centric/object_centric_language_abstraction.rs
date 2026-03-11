@@ -11,9 +11,12 @@ use crate::core::event_data::object_centric::linked_ocel::index_linked_ocel::{
 use crate::core::event_data::object_centric::linked_ocel::{IndexLinkedOCEL, LinkedOCELAccess};
 use crate::core::process_models::object_centric::ocdfg::object_centric_dfg_struct::OCDirectlyFollowsGraph;
 use crate::core::process_models::object_centric::ocpt::object_centric_process_tree_struct::{
-    OCPTLeafLabel, OCPTNode, OCPT,
+    IdentityRelationKind, OCPTLeafLabel, OCPTNode, OCPTOperatorType, OCPT,
 };
 use crate::core::process_models::object_centric::ocpt::{EventType, ObjectType};
+
+/// Identity implication pattern `(left_object_type, right_object_type, from_activity, to_activity)`.
+pub type IdentityPattern = (ObjectType, ObjectType, EventType, EventType);
 
 ///
 /// An object-centric language abstraction based on:
@@ -46,6 +49,9 @@ pub struct OCLanguageAbstraction {
     pub deficient_ev_type_per_ob_type: HashMap<ObjectType, HashSet<EventType>>,
     /// The optional event types per object type
     pub optional_ev_type_per_ob_type: HashMap<ObjectType, HashSet<EventType>>,
+    /// The identity implication patterns derived for footprint conformance
+    #[serde(default)]
+    pub ident: HashSet<IdentityPattern>,
 }
 
 impl OCLanguageAbstraction {
@@ -193,7 +199,7 @@ impl OCLanguageAbstraction {
                         );
                     let ob_types = compute_rel_ob_types(&related_ob_type_per_ev_type);
 
-                    Self {
+                    let mut abstraction = Self {
                         start_ev_type_per_ob_type,
                         end_ev_type_per_ob_type,
                         directly_follows_ev_types_per_ob_type,
@@ -239,7 +245,13 @@ impl OCLanguageAbstraction {
                             ),
                             &ob_types,
                         ),
-                    }
+                        ident: HashSet::new(),
+                    };
+                    abstraction.ident = compute_model_identity_implications(
+                        ocpt,
+                        &invert_ob_type_map(&abstraction.related_ev_type_per_ob_type),
+                    );
+                    abstraction
                 }
 
                 OCPTNode::Leaf(leaf) => match &leaf.activity_label {
@@ -305,7 +317,7 @@ impl OCLanguageAbstraction {
                             })
                             .multiunzip();
 
-                        Self {
+                        let mut abstraction = Self {
                             start_ev_type_per_ob_type,
                             end_ev_type_per_ob_type,
                             directly_follows_ev_types_per_ob_type,
@@ -314,7 +326,13 @@ impl OCLanguageAbstraction {
                             convergent_ev_type_per_ob_type,
                             deficient_ev_type_per_ob_type,
                             optional_ev_type_per_ob_type,
-                        }
+                            ident: HashSet::new(),
+                        };
+                        abstraction.ident = compute_model_identity_implications(
+                            ocpt,
+                            &invert_ob_type_map(&abstraction.related_ev_type_per_ob_type),
+                        );
+                        abstraction
                     }
                     OCPTLeafLabel::Tau => Self::default(),
                 },
@@ -487,7 +505,7 @@ impl OCLanguageAbstraction {
             });
         });
 
-        Self {
+        let mut abstraction = Self {
             start_ev_type_per_ob_type,
             end_ev_type_per_ob_type,
             directly_follows_ev_types_per_ob_type,
@@ -496,7 +514,13 @@ impl OCLanguageAbstraction {
             convergent_ev_type_per_ob_type,
             deficient_ev_type_per_ob_type,
             optional_ev_type_per_ob_type,
-        }
+            ident: HashSet::new(),
+        };
+        abstraction.ident = compute_log_identity_implications(
+            locel,
+            &invert_ob_type_map(&abstraction.related_ev_type_per_ob_type),
+        );
+        abstraction
     }
 
     ///
@@ -609,6 +633,302 @@ pub fn compute_rel_ob_types(
         .iter()
         .flat_map(|(_, ob_types)| ob_types.clone())
         .collect()
+}
+
+
+///
+/// Reverses a `HashMap<ObjectType, HashSet<EventType>>` to
+/// `HashMap<EventType, HashSet<ObjectType>>`.
+///
+pub fn invert_ob_type_map(
+    map: &HashMap<ObjectType, HashSet<EventType>>,
+) -> HashMap<EventType, HashSet<ObjectType>> {
+    let mut result: HashMap<EventType, HashSet<ObjectType>> = HashMap::new();
+    for (ob_type, ev_types) in map {
+        for ev in ev_types {
+            result
+                .entry(ev.clone())
+                .or_default()
+                .insert(ob_type.clone());
+        }
+    }
+    result
+}
+
+/// Computes the identity implication patterns for an OCEL abstraction.
+pub fn compute_log_identity_implications(
+    locel: &IndexLinkedOCEL,
+    log_rel: &HashMap<EventType, HashSet<ObjectType>>,
+) -> HashSet<IdentityPattern> {
+    let object_types: Vec<ObjectType> = locel.get_ob_types().map(|ot| ot.to_string()).collect();
+    let mut events_by_type: HashMap<EventType, Vec<EventIndex>> = HashMap::new();
+    for ev_type in locel.get_ev_types() {
+        let evs = locel.get_evs_of_type(ev_type).cloned().collect::<Vec<_>>();
+        events_by_type.insert(ev_type.to_string(), evs);
+    }
+
+    let mut result: HashSet<IdentityPattern> = HashSet::new();
+
+    for ot1 in &object_types {
+        for ot2 in &object_types {
+            if ot1 == ot2 {
+                continue;
+            }
+
+            let activities = activities_for_type_pair(log_rel, ot1, ot2);
+            for a in &activities {
+                for b in &activities {
+                    if a == b {
+                        continue;
+                    }
+
+                    let mut subrelations: Vec<(EventIndex, Vec<ObjectIndex>)> = Vec::new();
+                    if let Some(events) = events_by_type.get(a) {
+                        subrelations.extend(collect_event_objects_for_types(locel, events, ot1, ot2));
+                    }
+                    if let Some(events) = events_by_type.get(b) {
+                        subrelations.extend(collect_event_objects_for_types(locel, events, ot1, ot2));
+                    }
+
+                    if subrelations.is_empty() {
+                        continue;
+                    }
+
+                    if check_implication(locel, ot1, &subrelations) {
+                        result.insert((ot1.clone(), ot2.clone(), a.clone(), b.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    result
+}
+
+/// Computes the identity implication patterns for an OCPT abstraction.
+pub fn compute_model_identity_implications(
+    ocpt: &OCPT,
+    model_rel: &HashMap<EventType, HashSet<ObjectType>>,
+) -> HashSet<IdentityPattern> {
+    let mut raw: HashSet<IdentityPattern> = HashSet::new();
+    collect_tree_identity_patterns(&ocpt.root, model_rel, &mut raw);
+    close_identity_patterns(raw)
+}
+
+fn activities_for_type_pair(
+    log_rel: &HashMap<EventType, HashSet<ObjectType>>,
+    ot1: &str,
+    ot2: &str,
+) -> Vec<EventType> {
+    let mut activities: Vec<EventType> = log_rel
+        .iter()
+        .filter_map(|(act, types)| {
+            if types.contains(ot1) || types.contains(ot2) {
+                Some(act.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    activities.sort();
+    activities
+}
+
+fn collect_event_objects_for_types(
+    locel: &IndexLinkedOCEL,
+    events: &[EventIndex],
+    ot1: &str,
+    ot2: &str,
+) -> Vec<(EventIndex, Vec<ObjectIndex>)> {
+    let mut result = Vec::new();
+    for ev in events {
+        let mut objs: Vec<ObjectIndex> = locel
+            .get_e2o_set(ev)
+            .iter()
+            .filter(|ob| {
+                let ob_type = locel.get_ob_type_of(*ob);
+                ob_type == ot1 || ob_type == ot2
+            })
+            .copied()
+            .collect();
+
+        if objs.is_empty() {
+            continue;
+        }
+
+        objs.sort_unstable_by_key(|ob| ob.into_inner());
+        result.push((*ev, objs));
+    }
+    result
+}
+
+fn check_implication(
+    locel: &IndexLinkedOCEL,
+    ot1: &str,
+    subrelations: &[(EventIndex, Vec<ObjectIndex>)],
+) -> bool {
+    let mut object_hashes: HashMap<ObjectIndex, HashSet<Vec<ObjectIndex>>> = HashMap::new();
+
+    for (_ev, objs) in subrelations {
+        for ob in objs {
+            object_hashes.entry(*ob).or_default().insert(objs.clone());
+        }
+    }
+
+    let max_all = object_hashes
+        .values()
+        .map(|hashes| hashes.len())
+        .max()
+        .unwrap_or(0);
+    let mut max_ot1 = 0usize;
+    for (ob, hashes) in &object_hashes {
+        if locel.get_ob_type_of(ob) == ot1 {
+            max_ot1 = max_ot1.max(hashes.len());
+        }
+    }
+
+    let check1 = max_all == 1 && max_all > 0;
+    let check2 = max_ot1 == 1 && max_ot1 > 0;
+    check1 || check2
+}
+
+fn collect_tree_identity_patterns(
+    node: &OCPTNode,
+    model_rel: &HashMap<EventType, HashSet<ObjectType>>,
+    acc: &mut HashSet<IdentityPattern>,
+) {
+    match node {
+        OCPTNode::Operator(op) => match &op.operator_type {
+            OCPTOperatorType::IdentityRelation(rel) => {
+                let child = op.children.first();
+                if !matches!(
+                    rel.kind,
+                    IdentityRelationKind::Sync
+                        | IdentityRelationKind::ImpConcurrent
+                        | IdentityRelationKind::ImpOrdered
+                ) {
+                    if let Some(child) = child {
+                        collect_tree_identity_patterns(child, model_rel, acc);
+                    }
+                    return;
+                }
+
+                let activities = child.map(collect_activities).unwrap_or_default();
+
+                for a in &activities {
+                    for b in &activities {
+                        if a == b {
+                            continue;
+                        }
+                        for left in &rel.left {
+                            for right in &rel.right {
+                                if !model_rel
+                                    .get(a)
+                                    .is_some_and(|set| set.contains(left) && set.contains(right))
+                                {
+                                    continue;
+                                }
+                                if !model_rel
+                                    .get(b)
+                                    .is_some_and(|set| set.contains(left) && set.contains(right))
+                                {
+                                    continue;
+                                }
+
+                                acc.insert((left.clone(), right.clone(), a.clone(), b.clone()));
+                                if rel.kind.is_symmetric() {
+                                    acc.insert((right.clone(), left.clone(), a.clone(), b.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(child) = child {
+                    collect_tree_identity_patterns(child, model_rel, acc);
+                }
+            }
+            _ => {
+                for child in &op.children {
+                    collect_tree_identity_patterns(child, model_rel, acc);
+                }
+            }
+        },
+        OCPTNode::Leaf(_) => {}
+    }
+}
+
+fn collect_activities(node: &OCPTNode) -> HashSet<EventType> {
+    let mut result = HashSet::new();
+    match node {
+        OCPTNode::Operator(op) => {
+            for child in &op.children {
+                result.extend(collect_activities(child));
+            }
+        }
+        OCPTNode::Leaf(leaf) => {
+            if let crate::core::process_models::object_centric::ocpt::object_centric_process_tree_struct::OCPTLeafLabel::Activity(label) =
+                &leaf.activity_label
+            {
+                result.insert(label.clone());
+            }
+        }
+    }
+    result
+}
+
+fn close_identity_patterns(raw: HashSet<IdentityPattern>) -> HashSet<IdentityPattern> {
+    let mut by_activity: HashMap<(EventType, EventType), HashSet<(ObjectType, ObjectType)>> =
+        HashMap::new();
+
+    for (ot1, ot2, a, b) in raw {
+        by_activity.entry((a, b)).or_default().insert((ot1, ot2));
+    }
+
+    let mut result: HashSet<IdentityPattern> = HashSet::new();
+    for ((a, b), edges) in by_activity {
+        let closure = transitive_closure(edges);
+        for (ot1, ot2) in closure {
+            result.insert((ot1, ot2, a.clone(), b.clone()));
+        }
+    }
+
+    result
+}
+
+fn transitive_closure(
+    edges: HashSet<(ObjectType, ObjectType)>,
+) -> HashSet<(ObjectType, ObjectType)> {
+    let mut adj: HashMap<ObjectType, HashSet<ObjectType>> = HashMap::new();
+    let mut nodes: HashSet<ObjectType> = HashSet::new();
+    for (from, to) in &edges {
+        adj.entry(from.clone()).or_default().insert(to.clone());
+        nodes.insert(from.clone());
+        nodes.insert(to.clone());
+    }
+
+    let mut closure: HashSet<(ObjectType, ObjectType)> = HashSet::new();
+    for start in &nodes {
+        let mut stack = Vec::new();
+        let mut seen: HashSet<ObjectType> = HashSet::new();
+        if let Some(nexts) = adj.get(start) {
+            stack.extend(nexts.iter().cloned());
+        }
+        while let Some(curr) = stack.pop() {
+            if !seen.insert(curr.clone()) {
+                continue;
+            }
+            closure.insert((start.clone(), curr.clone()));
+            if let Some(nexts) = adj.get(&curr) {
+                for next in nexts {
+                    if !seen.contains(next) {
+                        stack.push(next.clone());
+                    }
+                }
+            }
+        }
+    }
+    closure
 }
 
 ///
@@ -852,13 +1172,18 @@ mod tests {
     use std::{fs::File, time::Instant};
 
     use crate::{
-        conformance::object_centric::object_centric_language_abstraction::{
-            compute_fitness_precision, OCLanguageAbstraction,
+        conformance::object_centric::{
+            footprint_based_ocpt::{
+                compute_footprint_conformance, compute_footprint_conformance_abstractions,
+            },
+            object_centric_language_abstraction::{
+                compute_fitness_precision, OCLanguageAbstraction,
+            },
         },
         core::{
             event_data::object_centric::linked_ocel::IndexLinkedOCEL,
             process_models::object_centric::ocpt::object_centric_process_tree_struct::{
-                OCPTNode, OCPTOperatorType, OCPT,
+                IdentityRelation, IdentityRelationKind, OCPTNode, OCPTOperatorType, OCPT,
             },
             OCEL,
         },
@@ -945,6 +1270,69 @@ mod tests {
             ("refund", ["o:3", "i:5", "e:1"]),
             o2o:
         )
+    }
+
+    fn create_identity_test_tree() -> OCPT {
+        let identity_rel = IdentityRelation {
+            left: vec!["o".to_string()],
+            right: vec!["i".to_string()],
+            kind: IdentityRelationKind::Sync,
+        };
+        let mut root = OCPTNode::new_operator(OCPTOperatorType::IdentityRelation(identity_rel));
+
+        let mut sequence = OCPTNode::new_operator(OCPTOperatorType::Sequence);
+        let mut first = OCPTNode::new_leaf(Some("a".to_string()));
+        first.add_related_ob_type(&"o".to_string());
+        first.add_related_ob_type(&"i".to_string());
+        let mut second = OCPTNode::new_leaf(Some("b".to_string()));
+        second.add_related_ob_type(&"o".to_string());
+        second.add_related_ob_type(&"i".to_string());
+        sequence.add_child(first);
+        sequence.add_child(second);
+        root.add_child(sequence);
+
+        OCPT::new(root)
+    }
+
+    #[test]
+    fn test_model_ident_empty_when_no_identity_wrapper() {
+        let tree = create_test_tree();
+        let abstraction = OCLanguageAbstraction::create_from_oc_process_tree(&tree);
+        assert!(abstraction.ident.is_empty());
+    }
+
+    #[test]
+    fn test_model_ident_populated_from_identity_wrapper() {
+        let tree = create_identity_test_tree();
+        let abstraction = OCLanguageAbstraction::create_from_oc_process_tree(&tree);
+        assert!(abstraction
+            .ident
+            .contains(&("o".to_string(), "i".to_string(), "a".to_string(), "b".to_string())));
+        assert!(abstraction
+            .ident
+            .contains(&("i".to_string(), "o".to_string(), "a".to_string(), "b".to_string())));
+    }
+
+    #[test]
+    fn test_abstraction_footprint_matches_raw_footprint() {
+        let tree = create_test_tree();
+        let ocel = create_test_ocel();
+        let locel = IndexLinkedOCEL::from_ocel(ocel.remove_orphan_objects());
+
+        let raw = compute_footprint_conformance(&locel, &tree);
+        let abstraction_log = OCLanguageAbstraction::create_from_ocel(&locel);
+        let abstraction_model = OCLanguageAbstraction::create_from_oc_process_tree(&tree);
+        let abstraction =
+            compute_footprint_conformance_abstractions(&abstraction_log, &abstraction_model);
+
+        assert!((raw.control_fitness - abstraction.control_fitness).abs() < f64::EPSILON);
+        assert!((raw.control_precision - abstraction.control_precision).abs() < f64::EPSILON);
+        assert!((raw.multiplicity_fitness - abstraction.multiplicity_fitness).abs() < f64::EPSILON);
+        assert!((raw.multiplicity_precision - abstraction.multiplicity_precision).abs() < f64::EPSILON);
+        assert!((raw.identity_fitness - abstraction.identity_fitness).abs() < f64::EPSILON);
+        assert!((raw.identity_precision - abstraction.identity_precision).abs() < f64::EPSILON);
+        assert!((raw.overall_fitness - abstraction.overall_fitness).abs() < f64::EPSILON);
+        assert!((raw.overall_precision - abstraction.overall_precision).abs() < f64::EPSILON);
     }
 
     #[test]
