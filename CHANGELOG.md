@@ -1,12 +1,55 @@
 # Changelog
 
-## `process_mining` 0.4.4
+## 0.5.5
+
+- `SlimLinkedOCEL` and bindings:
+  - `add_event` / `add_object` pad or truncate `attributes` to the declared length with a warning, instead of causing out-of-bounds panics later
+  - `add_e2o` / `add_o2o` / `delete_e2o` / `delete_o2o` return `bool`; invalid indices warn and return `false` instead of panicking
+  - Multiple qualifiers between the same `(event, object)` or `(from, to)` pair are kept, and reverse lookups return every qualifier
+  - `fat_ev` / `fat_ob` fall back to `Null` / empty attribute on missing positional values
+  - Drop `unwrap()`s on unknown type names in reverse-type lookups
+  - Expanded docstrings on `slim_ocel_bindings` for the auto-generated Python API docs
+- `Importable` / `Exportable` for `SlimLinkedOCEL` aligned with the `OCEL` versions
+- OCEL import/export supports `.gz` for all formats
+- Better defaults for OCEL 2.0 CSV export
+
+## 0.5.4
+
+- Add `stream_xes_bufread` function for streaming XES traces from a `BufRead` (supports gzipped input)
+- Remove noisy `println!` in OCEL XML import for extended OCELs
+
+## 0.5.3
+
+- Parse XES version from log element
+- Fix some missing unescapes in XML-based imports (XES, PNML)
+
+## 0.5.2
+
+- New `analysis` module with reusable analysis functions (also exposed as bindings ;))
+  - `analysis::case_centric::dotted_chart`: Configurable multi-axis dotted chart generation (`DottedChartOptions`)
+  - `analysis::case_centric::event_timestamp_histogram`: Aggregate event timestamps into bins grouped by activity (`EventTimestampOptions`)
+  - `analysis::object_centric::object_attribute_changes`: Extract time-stamped attribute change history for an OCEL object
+
+## 0.5.1
+- Rename bindings function for SlimLinkedOCEL bindings (not breaking, as 0.5.0 bindings were not published yet)
+
+## 0.5.0
+- Fix SlimLinkedOCEL addObject function (previously did not correctly expand the reverse E2O/O2O reference array)
+- Change error type of OCEL XML import to `OCELIOError` 
+(**Breaking**), return error if XML does not contain any event or object types
+  - Added related test (`test_xes_as_ocel_xml_import`) to ensure xes files are not correctly imported as OCEL
+- Implement `Default` for SlimLinkedOCEL, add `new` function for SlimLinkedOCEL
+- Expose SlimLinkedOCEL binding functions (e.g., for adding events/objects, getting relations, etc.)
+- Implement From<...> for (bi-directional) conversion between (XES) `AttributeValue`s to `OCELAttributeValue`s
+- Remove `Hash` derive from `OCELType` (**Breaking**)
+
+## 0.4.4
 - Fix version mismatch in macros crate
 
-## `process_mining` 0.4.3
+## 0.4.3
 - Fix: typo in function name: `oc_declare_conformace` -> `oc_declare_conformance` (**Breaking**)
 
-## `process_mining` 0.4.2
+## 0.4.2
 - **New OCEL CSV Format**
   - Added CSV format support for OCEL:
   - Added Importer/Exporter for CSV OCEL file format
@@ -33,12 +76,12 @@
 - Updates related to io module for CSV parsing (e.g., new error variant in `OCELIOError`)
 - Renamed binding `discover_oc-declare` to `discover_oc_declare`
 
-## `process_mining` 0.4.1
+## 0.4.1
 - Added `verbose` option to `XESImportOptions`, defaulting to true
   - Note: Technically this is a breaking change, however the recommended way to use `XESImportOptions` is non-exhaustive with default fallback:
     - e.g., ```XESImportOptions {verbose: false, ..Default::default()}```
 
-## `process_mining` 0.4.0
+## 0.4.0
 
 ### Restructuring (Current)
 - **Unified IO Traits**: Introduced `Importable` and `Exportable` traits in `process_mining::core::io` to standardize import and export operations across different data structures.

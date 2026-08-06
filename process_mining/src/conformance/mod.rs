@@ -5,5 +5,6 @@
 pub mod case_centric;
 pub mod object_centric;
 #[cfg(feature = "token-based-replay")]
+#[allow(unused_imports)]
 pub use case_centric::*;
 pub use object_centric::*;
