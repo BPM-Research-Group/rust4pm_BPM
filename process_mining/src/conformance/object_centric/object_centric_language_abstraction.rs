@@ -2,6 +2,7 @@
 use itertools::MultiUnzip;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::ops::{AddAssign, DivAssign};
 use uuid::Uuid;
 
@@ -366,6 +367,12 @@ impl OCLanguageAbstraction {
     ///  to be removed, i.e., they should not be contained if they do not have any e2o relation.
     ///
     pub fn create_from_ocel(locel: &IndexLinkedOCEL) -> Self {
+        Self::create_from_ocel_with_identity_evaluation(locel).0
+    }
+
+    fn create_from_ocel_with_identity_evaluation(
+        locel: &IndexLinkedOCEL,
+    ) -> (Self, LogIdentityEvaluation) {
         // Computes the directly-follows graphs for all object types
         let directly_follows_graph: OCDirectlyFollowsGraph<'_> =
             OCDirectlyFollowsGraph::create_from_ocel(locel);
@@ -516,11 +523,77 @@ impl OCLanguageAbstraction {
             optional_ev_type_per_ob_type,
             ident: HashSet::new(),
         };
-        abstraction.ident = compute_log_identity_implications(
+        let identity_evaluation = compute_log_identity_evaluation(
             locel,
             &invert_ob_type_map(&abstraction.related_ev_type_per_ob_type),
         );
-        abstraction
+        abstraction.ident = identity_evaluation.satisfied.clone();
+        (abstraction, identity_evaluation)
+    }
+
+    /// Creates an abstraction from a collection of independent OCEL cases.
+    ///
+    /// Each input is abstracted independently with [`Self::create_from_ocel`]. The footprint
+    /// fields are aggregated by set union, preserving the case-local semantics of deficiency and
+    /// optionality. Identity patterns must hold in every case where they are applicable.
+    ///
+    /// Returns [`Self::default`] when `locels` is empty.
+    pub fn create_from_ocels<'a>(locels: impl IntoIterator<Item = &'a IndexLinkedOCEL>) -> Self {
+        let mut result = Self::default();
+        let mut applicable_identity_patterns = HashSet::new();
+        let mut violated_identity_patterns = HashSet::new();
+
+        for locel in locels {
+            let (case_abstraction, identity_evaluation) =
+                Self::create_from_ocel_with_identity_evaluation(locel);
+
+            applicable_identity_patterns.extend(identity_evaluation.applicable.iter().cloned());
+            violated_identity_patterns.extend(
+                identity_evaluation
+                    .applicable
+                    .difference(&identity_evaluation.satisfied)
+                    .cloned(),
+            );
+
+            extend_map_sets(
+                &mut result.start_ev_type_per_ob_type,
+                case_abstraction.start_ev_type_per_ob_type,
+            );
+            extend_map_sets(
+                &mut result.end_ev_type_per_ob_type,
+                case_abstraction.end_ev_type_per_ob_type,
+            );
+            extend_map_sets(
+                &mut result.directly_follows_ev_types_per_ob_type,
+                case_abstraction.directly_follows_ev_types_per_ob_type,
+            );
+            extend_map_sets(
+                &mut result.related_ev_type_per_ob_type,
+                case_abstraction.related_ev_type_per_ob_type,
+            );
+            extend_map_sets(
+                &mut result.divergent_ev_type_per_ob_type,
+                case_abstraction.divergent_ev_type_per_ob_type,
+            );
+            extend_map_sets(
+                &mut result.convergent_ev_type_per_ob_type,
+                case_abstraction.convergent_ev_type_per_ob_type,
+            );
+            extend_map_sets(
+                &mut result.deficient_ev_type_per_ob_type,
+                case_abstraction.deficient_ev_type_per_ob_type,
+            );
+            extend_map_sets(
+                &mut result.optional_ev_type_per_ob_type,
+                case_abstraction.optional_ev_type_per_ob_type,
+            );
+        }
+
+        result.ident = applicable_identity_patterns
+            .difference(&violated_identity_patterns)
+            .cloned()
+            .collect();
+        result
     }
 
     ///
@@ -596,6 +669,16 @@ impl OCLanguageAbstraction {
     }
 }
 
+fn extend_map_sets<K, V>(target: &mut HashMap<K, HashSet<V>>, source: HashMap<K, HashSet<V>>)
+where
+    K: Eq + Hash,
+    V: Eq + Hash,
+{
+    for (key, values) in source {
+        target.entry(key).or_default().extend(values);
+    }
+}
+
 ///
 /// Reverses a `HashMap<EventType, HashSet<ObjectType>>` to `HashMap<ObjectType, HashSet<EventType>>`
 /// and inserts missing object types given in `ob_types`
@@ -635,7 +718,6 @@ pub fn compute_rel_ob_types(
         .collect()
 }
 
-
 ///
 /// Reverses a `HashMap<ObjectType, HashSet<EventType>>` to
 /// `HashMap<EventType, HashSet<ObjectType>>`.
@@ -660,6 +742,19 @@ pub fn compute_log_identity_implications(
     locel: &IndexLinkedOCEL,
     log_rel: &HashMap<EventType, HashSet<ObjectType>>,
 ) -> HashSet<IdentityPattern> {
+    compute_log_identity_evaluation(locel, log_rel).satisfied
+}
+
+#[derive(Default)]
+struct LogIdentityEvaluation {
+    applicable: HashSet<IdentityPattern>,
+    satisfied: HashSet<IdentityPattern>,
+}
+
+fn compute_log_identity_evaluation(
+    locel: &IndexLinkedOCEL,
+    log_rel: &HashMap<EventType, HashSet<ObjectType>>,
+) -> LogIdentityEvaluation {
     let object_types: Vec<ObjectType> = locel.get_ob_types().map(|ot| ot.to_string()).collect();
     let mut events_by_type: HashMap<EventType, Vec<EventIndex>> = HashMap::new();
     for ev_type in locel.get_ev_types() {
@@ -667,7 +762,7 @@ pub fn compute_log_identity_implications(
         events_by_type.insert(ev_type.to_string(), evs);
     }
 
-    let mut result: HashSet<IdentityPattern> = HashSet::new();
+    let mut result = LogIdentityEvaluation::default();
 
     for ot1 in &object_types {
         for ot2 in &object_types {
@@ -684,18 +779,22 @@ pub fn compute_log_identity_implications(
 
                     let mut subrelations: Vec<(EventIndex, Vec<ObjectIndex>)> = Vec::new();
                     if let Some(events) = events_by_type.get(a) {
-                        subrelations.extend(collect_event_objects_for_types(locel, events, ot1, ot2));
+                        subrelations
+                            .extend(collect_event_objects_for_types(locel, events, ot1, ot2));
                     }
                     if let Some(events) = events_by_type.get(b) {
-                        subrelations.extend(collect_event_objects_for_types(locel, events, ot1, ot2));
+                        subrelations
+                            .extend(collect_event_objects_for_types(locel, events, ot1, ot2));
                     }
 
                     if subrelations.is_empty() {
                         continue;
                     }
 
+                    let pattern = (ot1.clone(), ot2.clone(), a.clone(), b.clone());
+                    result.applicable.insert(pattern.clone());
                     if check_implication(locel, ot1, &subrelations) {
-                        result.insert((ot1.clone(), ot2.clone(), a.clone(), b.clone()));
+                        result.satisfied.insert(pattern);
                     }
                 }
             }
@@ -1294,6 +1393,256 @@ mod tests {
         OCPT::new(root)
     }
 
+    fn linked(ocel: OCEL) -> IndexLinkedOCEL {
+        IndexLinkedOCEL::from_ocel(ocel.remove_orphan_objects())
+    }
+
+    fn identity_pattern() -> (String, String, String, String) {
+        (
+            "o".to_string(),
+            "i".to_string(),
+            "a".to_string(),
+            "b".to_string(),
+        )
+    }
+
+    #[test]
+    fn test_collection_unions_start_end_and_directly_follows() {
+        let first = linked(ocel!(
+            events:
+            ("a", ["o:1"]),
+            ("b", ["o:1"]),
+            o2o:
+        ));
+        let second = linked(ocel!(
+            events:
+            ("c", ["o:1"]),
+            ("d", ["o:1"]),
+            o2o:
+        ));
+
+        let abstraction = OCLanguageAbstraction::create_from_ocels([&first, &second]);
+
+        assert_eq!(
+            abstraction.start_ev_type_per_ob_type["o"],
+            ["a".to_string(), "c".to_string()].into_iter().collect()
+        );
+        assert_eq!(
+            abstraction.end_ev_type_per_ob_type["o"],
+            ["b".to_string(), "d".to_string()].into_iter().collect()
+        );
+        assert_eq!(
+            abstraction.directly_follows_ev_types_per_ob_type["o"],
+            [
+                ("a".to_string(), "b".to_string()),
+                ("c".to_string(), "d".to_string()),
+            ]
+            .into_iter()
+            .collect()
+        );
+    }
+
+    #[test]
+    fn test_collection_unions_relatedness_convergence_and_divergence() {
+        let convergent = linked(ocel!(
+            events:
+            ("converge", ["o:1", "i:1", "i:2"]),
+            o2o:
+        ));
+        let divergent = linked(ocel!(
+            events:
+            ("diverge", ["o:1", "i:1"]),
+            ("diverge", ["o:1", "i:2"]),
+            o2o:
+        ));
+
+        let abstraction = OCLanguageAbstraction::create_from_ocels([&convergent, &divergent]);
+
+        assert_eq!(
+            abstraction.related_ev_type_per_ob_type["i"],
+            ["converge".to_string(), "diverge".to_string()]
+                .into_iter()
+                .collect()
+        );
+        assert!(abstraction.convergent_ev_type_per_ob_type["i"].contains("converge"));
+        assert!(abstraction.divergent_ev_type_per_ob_type["o"].contains("diverge"));
+    }
+
+    #[test]
+    fn test_collection_cross_case_variability_does_not_create_deficiency() {
+        let with_item = linked(ocel!(
+            events:
+            ("pack", ["o:1", "i:1"]),
+            o2o:
+        ));
+        let without_item = linked(ocel!(
+            events:
+            ("pack", ["o:1"]),
+            o2o:
+        ));
+
+        let abstraction = OCLanguageAbstraction::create_from_ocels([&with_item, &without_item]);
+
+        assert!(!abstraction.deficient_ev_type_per_ob_type["i"].contains("pack"));
+    }
+
+    #[test]
+    fn test_collection_within_case_variability_creates_deficiency() {
+        let deficient = linked(ocel!(
+            events:
+            ("pack", ["o:1", "i:1"]),
+            ("pack", ["o:2"]),
+            o2o:
+        ));
+
+        let abstraction = OCLanguageAbstraction::create_from_ocels([&deficient]);
+
+        assert!(abstraction.deficient_ev_type_per_ob_type["i"].contains("pack"));
+    }
+
+    #[test]
+    fn test_collection_cross_case_variability_does_not_create_optionality() {
+        let with_item = linked(ocel!(
+            events:
+            ("pack", ["o:1", "i:1"]),
+            o2o:
+        ));
+        let without_item = linked(ocel!(
+            events:
+            ("pack", ["o:1"]),
+            o2o:
+        ));
+
+        let abstraction = OCLanguageAbstraction::create_from_ocels([&with_item, &without_item]);
+
+        assert!(!abstraction.optional_ev_type_per_ob_type["i"].contains("pack"));
+    }
+
+    #[test]
+    fn test_collection_within_case_optionality_is_retained() {
+        let optional = linked(ocel!(
+            events:
+            ("pack", ["o:1", "i:1"]),
+            ("register", ["i:2"]),
+            o2o:
+        ));
+        let other = linked(ocel!(
+            events:
+            ("pack", ["o:1", "i:1"]),
+            o2o:
+        ));
+
+        let abstraction = OCLanguageAbstraction::create_from_ocels([&optional, &other]);
+
+        assert!(abstraction.optional_ev_type_per_ob_type["i"].contains("pack"));
+    }
+
+    #[test]
+    fn test_collection_identity_pattern_in_all_applicable_cases_is_retained() {
+        let first = linked(ocel!(
+            events:
+            ("a", ["o:1", "i:1"]),
+            ("b", ["o:1", "i:1"]),
+            o2o:
+        ));
+        let second = linked(ocel!(
+            events:
+            ("a", ["o:2", "i:2"]),
+            ("b", ["o:2", "i:2"]),
+            o2o:
+        ));
+
+        let abstraction = OCLanguageAbstraction::create_from_ocels([&first, &second]);
+
+        assert!(abstraction.ident.contains(&identity_pattern()));
+    }
+
+    #[test]
+    fn test_collection_identity_violation_in_applicable_case_removes_pattern() {
+        let holding = linked(ocel!(
+            events:
+            ("a", ["o:1", "i:1"]),
+            ("b", ["o:1", "i:1"]),
+            o2o:
+        ));
+        let violating = linked(ocel!(
+            events:
+            ("a", ["o:1", "i:1"]),
+            ("b", ["o:1", "i:2"]),
+            o2o:
+        ));
+
+        let abstraction = OCLanguageAbstraction::create_from_ocels([&holding, &violating]);
+
+        assert!(!abstraction.ident.contains(&identity_pattern()));
+    }
+
+    #[test]
+    fn test_collection_non_applicable_case_does_not_remove_identity_pattern() {
+        let applicable = linked(ocel!(
+            events:
+            ("a", ["o:1", "i:1"]),
+            ("b", ["o:1", "i:1"]),
+            o2o:
+        ));
+        let non_applicable = linked(ocel!(
+            events:
+            ("a", ["o:1"]),
+            ("b", ["o:1"]),
+            o2o:
+        ));
+
+        let abstraction = OCLanguageAbstraction::create_from_ocels([&applicable, &non_applicable]);
+
+        assert!(abstraction.ident.contains(&identity_pattern()));
+    }
+
+    #[test]
+    fn test_collection_reused_local_event_and_object_ids_do_not_collide() {
+        let first = linked(ocel!(
+            events:
+            ("first", ["o:1"]),
+            o2o:
+        ));
+        let second = linked(ocel!(
+            events:
+            ("second", ["o:1"]),
+            o2o:
+        ));
+        assert_eq!(
+            first.get_ocel_ref().events[0].id,
+            second.get_ocel_ref().events[0].id
+        );
+        assert_eq!(
+            first.get_ocel_ref().objects[0].id,
+            second.get_ocel_ref().objects[0].id
+        );
+
+        let abstraction = OCLanguageAbstraction::create_from_ocels([&first, &second]);
+
+        assert_eq!(
+            abstraction.start_ev_type_per_ob_type["o"],
+            ["first".to_string(), "second".to_string()]
+                .into_iter()
+                .collect()
+        );
+    }
+
+    #[test]
+    fn test_collection_empty_input_returns_default_abstraction() {
+        let abstraction = OCLanguageAbstraction::create_from_ocels(std::iter::empty());
+
+        assert!(abstraction.start_ev_type_per_ob_type.is_empty());
+        assert!(abstraction.end_ev_type_per_ob_type.is_empty());
+        assert!(abstraction.directly_follows_ev_types_per_ob_type.is_empty());
+        assert!(abstraction.related_ev_type_per_ob_type.is_empty());
+        assert!(abstraction.divergent_ev_type_per_ob_type.is_empty());
+        assert!(abstraction.convergent_ev_type_per_ob_type.is_empty());
+        assert!(abstraction.deficient_ev_type_per_ob_type.is_empty());
+        assert!(abstraction.optional_ev_type_per_ob_type.is_empty());
+        assert!(abstraction.ident.is_empty());
+    }
+
     #[test]
     fn test_model_ident_empty_when_no_identity_wrapper() {
         let tree = create_test_tree();
@@ -1305,12 +1654,18 @@ mod tests {
     fn test_model_ident_populated_from_identity_wrapper() {
         let tree = create_identity_test_tree();
         let abstraction = OCLanguageAbstraction::create_from_oc_process_tree(&tree);
-        assert!(abstraction
-            .ident
-            .contains(&("o".to_string(), "i".to_string(), "a".to_string(), "b".to_string())));
-        assert!(abstraction
-            .ident
-            .contains(&("i".to_string(), "o".to_string(), "a".to_string(), "b".to_string())));
+        assert!(abstraction.ident.contains(&(
+            "o".to_string(),
+            "i".to_string(),
+            "a".to_string(),
+            "b".to_string()
+        )));
+        assert!(abstraction.ident.contains(&(
+            "i".to_string(),
+            "o".to_string(),
+            "a".to_string(),
+            "b".to_string()
+        )));
     }
 
     #[test]
@@ -1328,7 +1683,9 @@ mod tests {
         assert!((raw.control_fitness - abstraction.control_fitness).abs() < f64::EPSILON);
         assert!((raw.control_precision - abstraction.control_precision).abs() < f64::EPSILON);
         assert!((raw.multiplicity_fitness - abstraction.multiplicity_fitness).abs() < f64::EPSILON);
-        assert!((raw.multiplicity_precision - abstraction.multiplicity_precision).abs() < f64::EPSILON);
+        assert!(
+            (raw.multiplicity_precision - abstraction.multiplicity_precision).abs() < f64::EPSILON
+        );
         assert!((raw.identity_fitness - abstraction.identity_fitness).abs() < f64::EPSILON);
         assert!((raw.identity_precision - abstraction.identity_precision).abs() < f64::EPSILON);
         assert!((raw.overall_fitness - abstraction.overall_fitness).abs() < f64::EPSILON);
