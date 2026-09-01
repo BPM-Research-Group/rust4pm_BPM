@@ -534,16 +534,75 @@ impl OCLanguageAbstraction {
     /// Creates an abstraction from a collection of independent OCEL cases.
     ///
     /// Each input is abstracted independently with [`Self::create_from_ocel`]. The footprint
-    /// fields are aggregated by set union, preserving the case-local semantics of deficiency and
-    /// optionality. Identity patterns must hold in every case where they are applicable.
+    /// fields are aggregated by set union, except deficiency and optionality, which are derived
+    /// from event and object occurrence counts across the complete collection. Identity patterns
+    /// must hold in every case where they are applicable.
     ///
     /// Returns [`Self::default`] when `locels` is empty.
     pub fn create_from_ocels<'a>(locels: impl IntoIterator<Item = &'a IndexLinkedOCEL>) -> Self {
         let mut result = Self::default();
         let mut applicable_identity_patterns = HashSet::new();
         let mut violated_identity_patterns = HashSet::new();
+        let mut activity_event_counts: HashMap<EventType, usize> = HashMap::new();
+        let mut related_activity_event_counts: HashMap<(EventType, ObjectType), usize> =
+            HashMap::new();
+        let mut object_counts: HashMap<ObjectType, usize> = HashMap::new();
+        let mut participating_object_counts: HashMap<(EventType, ObjectType), usize> =
+            HashMap::new();
 
         for locel in locels {
+            let mut case_participating_objects: HashMap<
+                (EventType, ObjectType),
+                HashSet<ObjectIndex>,
+            > = HashMap::new();
+
+            for ev_index in locel.get_all_evs() {
+                let ev_type = locel.get_ev_type_of(&ev_index).to_string();
+                let mut related_ob_types = HashSet::new();
+
+                for (_, ob_index) in locel.get_e2o(&ev_index) {
+                    let ob_type = locel.get_ob_type_of(ob_index);
+                    related_ob_types.insert(ob_type);
+                    case_participating_objects
+                        .entry((ev_type.clone(), ob_type.to_string()))
+                        .or_default()
+                        .insert(*ob_index);
+                }
+
+                // Match single-OCEL deficiency semantics: events without E2O relations are not
+                // activity occurrences for the deficiency denominator.
+                if related_ob_types.is_empty() {
+                    continue;
+                }
+
+                *activity_event_counts.entry(ev_type.clone()).or_default() += 1;
+
+                // The set ensures that an event contributes at most once per object type,
+                // independently of how many objects of that type it relates to.
+                for ob_type in related_ob_types {
+                    *related_activity_event_counts
+                        .entry((ev_type.clone(), ob_type.to_string()))
+                        .or_default() += 1;
+                }
+            }
+
+            for (key, participating_objects) in case_participating_objects {
+                *participating_object_counts.entry(key).or_default() += participating_objects.len();
+            }
+
+            for ob_type in locel.get_ob_types() {
+                *object_counts.entry(ob_type.to_string()).or_default() +=
+                    locel.get_obs_of_type(ob_type).count();
+                result
+                    .deficient_ev_type_per_ob_type
+                    .entry(ob_type.to_string())
+                    .or_default();
+                result
+                    .optional_ev_type_per_ob_type
+                    .entry(ob_type.to_string())
+                    .or_default();
+            }
+
             let (case_abstraction, identity_evaluation) =
                 Self::create_from_ocel_with_identity_evaluation(locel);
 
@@ -579,14 +638,28 @@ impl OCLanguageAbstraction {
                 &mut result.convergent_ev_type_per_ob_type,
                 case_abstraction.convergent_ev_type_per_ob_type,
             );
-            extend_map_sets(
-                &mut result.deficient_ev_type_per_ob_type,
-                case_abstraction.deficient_ev_type_per_ob_type,
-            );
-            extend_map_sets(
-                &mut result.optional_ev_type_per_ob_type,
-                case_abstraction.optional_ev_type_per_ob_type,
-            );
+        }
+
+        for ((ev_type, ob_type), related_activity_events) in related_activity_event_counts {
+            let total_activity_events = activity_event_counts[&ev_type];
+            if related_activity_events > 0 && related_activity_events < total_activity_events {
+                result
+                    .deficient_ev_type_per_ob_type
+                    .entry(ob_type)
+                    .or_default()
+                    .insert(ev_type);
+            }
+        }
+
+        for ((ev_type, ob_type), participating_objects) in participating_object_counts {
+            let total_objects = object_counts[&ob_type];
+            if participating_objects > 0 && participating_objects < total_objects {
+                result
+                    .optional_ev_type_per_ob_type
+                    .entry(ob_type)
+                    .or_default()
+                    .insert(ev_type);
+            }
         }
 
         result.ident = applicable_identity_patterns
@@ -1469,7 +1542,7 @@ mod tests {
     }
 
     #[test]
-    fn test_collection_cross_case_variability_does_not_create_deficiency() {
+    fn test_collection_cross_case_variability_creates_global_deficiency() {
         let with_item = linked(ocel!(
             events:
             ("pack", ["o:1", "i:1"]),
@@ -1482,6 +1555,83 @@ mod tests {
         ));
 
         let abstraction = OCLanguageAbstraction::create_from_ocels([&with_item, &without_item]);
+
+        assert!(abstraction.deficient_ev_type_per_ob_type["i"].contains("pack"));
+    }
+
+    #[test]
+    fn test_collection_all_occurrences_related_across_cases_are_not_deficient() {
+        let first = linked(ocel!(
+            events:
+            ("pack", ["o:1", "i:1"]),
+            o2o:
+        ));
+        let second = linked(ocel!(
+            events:
+            ("pack", ["o:2", "i:2"]),
+            o2o:
+        ));
+
+        let abstraction = OCLanguageAbstraction::create_from_ocels([&first, &second]);
+
+        assert!(abstraction.related_ev_type_per_ob_type["i"].contains("pack"));
+        assert!(!abstraction.deficient_ev_type_per_ob_type["i"].contains("pack"));
+        assert!(!abstraction.optional_ev_type_per_ob_type["i"].contains("pack"));
+    }
+
+    #[test]
+    fn test_collection_no_related_occurrences_are_unrelated_and_not_deficient_or_optional() {
+        let first = linked(ocel!(
+            events:
+            ("pack", ["o:1"]),
+            ("register", ["i:1"]),
+            o2o:
+        ));
+        let second = linked(ocel!(
+            events:
+            ("pack", ["o:2"]),
+            ("register", ["i:2"]),
+            o2o:
+        ));
+
+        let abstraction = OCLanguageAbstraction::create_from_ocels([&first, &second]);
+
+        assert!(!abstraction.related_ev_type_per_ob_type["i"].contains("pack"));
+        assert!(!abstraction.deficient_ev_type_per_ob_type["i"].contains("pack"));
+        assert!(!abstraction.optional_ev_type_per_ob_type["i"].contains("pack"));
+    }
+
+    #[test]
+    fn test_collection_multiple_same_type_objects_count_event_once() {
+        let with_two_items = linked(ocel!(
+            events:
+            ("pack", ["o:1", "i:1", "i:2"]),
+            o2o:
+        ));
+        let without_item = linked(ocel!(
+            events:
+            ("pack", ["o:2"]),
+            o2o:
+        ));
+
+        let abstraction =
+            OCLanguageAbstraction::create_from_ocels([&with_two_items, &without_item]);
+
+        assert!(abstraction.deficient_ev_type_per_ob_type["i"].contains("pack"));
+    }
+
+    #[test]
+    fn test_collection_events_without_e2o_are_excluded_from_deficiency_denominator() {
+        let mut ocel = ocel!(
+            events:
+            ("pack", ["o:1", "i:1"]),
+            ("pack", ["o:1", "i:1"]),
+            o2o:
+        );
+        ocel.events[1].relationships.clear();
+        let case = linked(ocel);
+
+        let abstraction = OCLanguageAbstraction::create_from_ocels([&case]);
 
         assert!(!abstraction.deficient_ev_type_per_ob_type["i"].contains("pack"));
     }
@@ -1501,21 +1651,56 @@ mod tests {
     }
 
     #[test]
-    fn test_collection_cross_case_variability_does_not_create_optionality() {
-        let with_item = linked(ocel!(
+    fn test_collection_cross_case_variability_creates_global_optionality() {
+        let packing = linked(ocel!(
             events:
             ("pack", ["o:1", "i:1"]),
             o2o:
         ));
-        let without_item = linked(ocel!(
+        let storing = linked(ocel!(
             events:
-            ("pack", ["o:1"]),
+            ("store", ["i:2"]),
             o2o:
         ));
 
-        let abstraction = OCLanguageAbstraction::create_from_ocels([&with_item, &without_item]);
+        let abstraction = OCLanguageAbstraction::create_from_ocels([&packing, &storing]);
 
+        assert!(abstraction.related_ev_type_per_ob_type["i"].contains("pack"));
+        assert!(abstraction.optional_ev_type_per_ob_type["i"].contains("pack"));
+    }
+
+    #[test]
+    fn test_collection_all_objects_participating_across_cases_are_not_optional() {
+        let first = linked(ocel!(
+            events:
+            ("pack", ["i:1"]),
+            o2o:
+        ));
+        let second = linked(ocel!(
+            events:
+            ("pack", ["i:2"]),
+            o2o:
+        ));
+
+        let abstraction = OCLanguageAbstraction::create_from_ocels([&first, &second]);
+
+        assert!(abstraction.related_ev_type_per_ob_type["i"].contains("pack"));
         assert!(!abstraction.optional_ev_type_per_ob_type["i"].contains("pack"));
+    }
+
+    #[test]
+    fn test_collection_object_participating_in_multiple_events_counts_once() {
+        let repeated_participation = linked(ocel!(
+            events:
+            ("pack", ["i:1"]),
+            ("pack", ["i:1"]),
+            ("store", ["i:2"]),
+            o2o:
+        ));
+
+        let abstraction = OCLanguageAbstraction::create_from_ocels([&repeated_participation]);
+
+        assert!(abstraction.optional_ev_type_per_ob_type["i"].contains("pack"));
     }
 
     #[test]
@@ -1601,31 +1786,26 @@ mod tests {
     fn test_collection_reused_local_event_and_object_ids_do_not_collide() {
         let first = linked(ocel!(
             events:
-            ("first", ["o:1"]),
+            ("pack", ["o:1", "i:1"]),
             o2o:
         ));
         let second = linked(ocel!(
             events:
-            ("second", ["o:1"]),
+            ("pack", ["o:1"]),
+            ("register", ["i:1"]),
             o2o:
         ));
         assert_eq!(
             first.get_ocel_ref().events[0].id,
             second.get_ocel_ref().events[0].id
         );
-        assert_eq!(
-            first.get_ocel_ref().objects[0].id,
-            second.get_ocel_ref().objects[0].id
-        );
+        assert!(first.get_ob_index("o:1").is_some() && second.get_ob_index("o:1").is_some());
+        assert!(first.get_ob_index("i:1").is_some() && second.get_ob_index("i:1").is_some());
 
         let abstraction = OCLanguageAbstraction::create_from_ocels([&first, &second]);
 
-        assert_eq!(
-            abstraction.start_ev_type_per_ob_type["o"],
-            ["first".to_string(), "second".to_string()]
-                .into_iter()
-                .collect()
-        );
+        assert!(abstraction.deficient_ev_type_per_ob_type["i"].contains("pack"));
+        assert!(abstraction.optional_ev_type_per_ob_type["i"].contains("pack"));
     }
 
     #[test]
