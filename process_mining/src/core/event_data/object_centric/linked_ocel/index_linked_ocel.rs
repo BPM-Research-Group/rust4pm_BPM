@@ -121,7 +121,10 @@ pub struct IndexLinkedOCEL {
 impl IndexLinkedOCEL {
     /// Process an [`OCEL`] into a [`IndexLinkedOCEL`]
     ///
-    /// The [`IndexLinkedOCEL`] takes ownership of the [`OCEL`]
+    /// The [`IndexLinkedOCEL`] takes ownership of the [`OCEL`]. Construction sorts events by
+    /// timestamp and builds lookup/index structures local to this OCEL. It does not remove events
+    /// without E2O relationships or objects without E2O relationships, so both remain available as
+    /// multiplicity witnesses for language abstraction.
     pub fn from_ocel(ocel: OCEL) -> Self {
         Self::from(ocel)
     }
