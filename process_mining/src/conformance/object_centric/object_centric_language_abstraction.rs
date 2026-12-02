@@ -913,6 +913,11 @@ fn collect_event_objects_for_types(
     result
 }
 
+/// Checks the identity implication `ot1 => ot2` object-wise: it holds iff every object of type
+/// `ot1` occurs, over all given events, together with exactly one distinct set of `ot1` and `ot2`
+/// objects. This is stricter than the set-wise reading (equal `ot1`-sets imply equal `ot2`-sets,
+/// BPM 2026 footprint, Def. 4), which also appears in the literature; the object-wise reading is
+/// the intended one here.
 fn check_implication(
     locel: &IndexLinkedOCEL,
     ot1: &str,
