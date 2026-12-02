@@ -918,6 +918,9 @@ fn collect_event_objects_for_types(
 /// objects. This is stricter than the set-wise reading (equal `ot1`-sets imply equal `ot2`-sets,
 /// BPM 2026 footprint, Def. 4), which also appears in the literature; the object-wise reading is
 /// the intended one here.
+///
+/// Events without objects of `ot1` are not considered: the empty set is not a valid identity for
+/// the implying type.
 fn check_implication(
     locel: &IndexLinkedOCEL,
     ot1: &str,
