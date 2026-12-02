@@ -1126,21 +1126,15 @@ impl OCPTOperator {
     }
 
     ///
-    /// Computes deficiency by:
-    /// 1. Checking whether object types are convergent in the leaves or optional
-    /// 2. Recursively checks for a given event type and object type whether:
-    ///    i. If an object type is divergent for all leaves of a sequence or parallel operator
-    ///    ii. If an object type is divergent for any leaf of a choice operator
-    ///    iii. If the object type is divergent for the first child of loop operator
-    /// 3. Checks for a leaf whether the object type is divergent or deficient, or if all other
-    ///    object types, which are related to the leaf, are either converging or optional
+    /// Computes deficiency: an object type is deficient for an event type if any leaf with that
+    /// event type allows the object type to be deficient (BPM 2026 footprint, Sec. 3.3).
     ///
     pub fn compute_def<'a>(
         &'a self,
         root_rel_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
-        root_opt_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
-        root_conv_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
-        root_div_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
+        _root_opt_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
+        _root_conv_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
+        _root_div_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
         root_def_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
     ) -> HashMap<&'a EventType, HashSet<&'a ObjectType>> {
         let mut result: HashMap<&EventType, HashSet<&ObjectType>> = HashMap::new();
@@ -1148,63 +1142,14 @@ impl OCPTOperator {
             result.insert(rel_ev_type, HashSet::new());
         });
 
-        let mut candidates: HashSet<(&EventType, &ObjectType)> = HashSet::new();
-
         root_def_ob_types
             .iter()
-            .for_each(|(&ev_type, leaf_conv_ob_types)| {
-                leaf_conv_ob_types.iter().for_each(|leaf_conv_ob_type| {
-                    if root_conv_ob_types
-                        .get(ev_type)
-                        .unwrap_or(&Default::default())
-                        .contains(leaf_conv_ob_type)
-                        || root_opt_ob_types
-                            .get(ev_type)
-                            .unwrap_or(&Default::default())
-                            .contains(leaf_conv_ob_type)
-                    {
-                        result.entry(ev_type).or_default().insert(leaf_conv_ob_type);
-                    } else {
-                        candidates.insert((ev_type, leaf_conv_ob_type));
-                    }
-                })
+            .for_each(|(&ev_type, leaf_def_ob_types)| {
+                result
+                    .entry(ev_type)
+                    .or_default()
+                    .extend(leaf_def_ob_types.iter().copied());
             });
-
-        'outer_loop: for (ev_type, candidate_ob_type) in candidates {
-            let mut competitors: HashSet<&ObjectType> = root_rel_ob_types
-                .get(ev_type)
-                .unwrap_or(&Default::default())
-                .clone();
-            competitors = competitors
-                .difference(
-                    root_def_ob_types
-                        .get(&ev_type)
-                        .unwrap_or(&Default::default()),
-                )
-                .copied()
-                .collect();
-            competitors = competitors
-                .difference(
-                    root_div_ob_types
-                        .get(&ev_type)
-                        .unwrap_or(&Default::default()),
-                )
-                .copied()
-                .collect();
-            competitors.remove(&candidate_ob_type);
-
-            for competitor_ob_type in competitors {
-                if !self.check_def_subroutine_for_competitor(
-                    candidate_ob_type,
-                    competitor_ob_type,
-                    root_opt_ob_types,
-                ) {
-                    continue 'outer_loop;
-                }
-            }
-
-            result.entry(ev_type).or_default().insert(candidate_ob_type);
-        }
 
         result
     }
