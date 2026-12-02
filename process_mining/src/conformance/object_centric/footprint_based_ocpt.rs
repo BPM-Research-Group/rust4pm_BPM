@@ -166,12 +166,9 @@ fn build_pattern_universe(
     let mut object_types: Vec<ObjectType> = object_type_set.into_iter().collect();
     object_types.sort();
 
-    // NOTE: Python uses a concatenated list here, which can double-count activities.
-    // This deviates from the paper, which implies a set-based universe of patterns.
-    let mut total_activities: Vec<EventType> = Vec::new();
-    total_activities.extend(log_rel.keys().cloned());
-    total_activities.extend(model_rel.keys().cloned());
-    total_activities.sort();
+    // Multiplicity and identity patterns range over the set of activities of log and model
+    // (BPM 2026 footprint, Sec. 3.2), so activities occurring in both are counted once.
+    let total_activities = alphabet.clone();
 
     (alphabet, object_types, total_activities)
 }
