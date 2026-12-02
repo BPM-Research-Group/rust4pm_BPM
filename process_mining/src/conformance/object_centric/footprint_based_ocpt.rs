@@ -294,6 +294,9 @@ fn build_identity_patterns(
                     if !(in_log(a) && in_log(b)) {
                         log_unsupported_identity_pattern(&key);
                     }
+                    // A pattern absent from the log's identity patterns counts as a violation,
+                    // also if it is vacuous in the log (e.g., `b` never occurs): the log does not
+                    // support it and hence cannot confirm it.
                     log_values.push(!log_ident.contains(&key));
                     model_values.push(!model_ident.contains(&key));
                 }
