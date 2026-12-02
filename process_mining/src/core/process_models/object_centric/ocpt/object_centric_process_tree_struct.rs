@@ -818,16 +818,7 @@ impl OCPTOperator {
         });
 
         // Aggregate the children's results
-        let result: HashMap<&EventType, HashSet<&ObjectType>> = self
-            .children
-            .iter()
-            .flat_map(|child| {
-                rel_ob_types_per_node_ot
-                    .get(child.get_uuid())
-                    .unwrap()
-                    .clone()
-            })
-            .collect::<_>();
+        let result = self.aggregate_children_ob_types_per_event_type(rel_ob_types_per_node_ot);
 
         rel_ob_types_per_node_ot.insert(self.uuid, result);
     }
@@ -859,16 +850,20 @@ impl OCPTOperator {
     }
 
     ///
-    /// Aggregates the childrens object types per event types for a given node dictionary
+    /// Aggregates the childrens object types per event types for a given node dictionary.
+    /// Leaves with duplicate labels are treated as a single activity that may show the behaviour
+    /// of any of them (BPM 2026 footprint, Sec. 3.3), so their object types are united.
     ///
     pub fn aggregate_children_ob_types_per_event_type<'a>(
         &'a self,
         ob_types_per_node: &mut HashMap<Uuid, HashMap<&'a EventType, HashSet<&'a ObjectType>>>,
     ) -> HashMap<&'a EventType, HashSet<&'a ObjectType>> {
+        let mut result: HashMap<&'a EventType, HashSet<&'a ObjectType>> = HashMap::new();
         self.children
             .iter()
             .flat_map(|child| ob_types_per_node.get(child.get_uuid()).unwrap().clone())
-            .collect::<HashMap<_, _>>()
+            .for_each(|(ev_type, ob_types)| result.entry(ev_type).or_default().extend(ob_types));
+        result
     }
 
     ///
