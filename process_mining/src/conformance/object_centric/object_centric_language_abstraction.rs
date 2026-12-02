@@ -104,11 +104,19 @@ impl OCLanguageAbstraction {
                     > = node_map.clone();
                     op.compute_leaf_def(&mut leaf_def_ob_types_per_node);
 
-                    // Recursively compute optionality
+                    // Recursively compute optionality, starting from the leaves' divergence
                     let mut optional_ev_type_per_ob_type: HashMap<
                         Uuid,
                         HashMap<&EventType, HashSet<&ObjectType>>,
-                    > = divergent_ev_type_per_ob_type.clone();
+                    > = node_map.clone();
+                    ocpt.find_all_leaves().into_iter().for_each(|leaf| {
+                        if let OCPTLeafLabel::Activity(leaf_label) = &leaf.activity_label {
+                            optional_ev_type_per_ob_type
+                                .entry(leaf.uuid)
+                                .or_default()
+                                .insert(leaf_label, leaf.divergent_ob_types.iter().collect());
+                        }
+                    });
                     op.compute_opt(
                         &mut optional_ev_type_per_ob_type,
                         &related_ev_type_per_ob_type,

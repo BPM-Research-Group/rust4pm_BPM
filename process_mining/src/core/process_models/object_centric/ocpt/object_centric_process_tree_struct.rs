@@ -933,7 +933,7 @@ impl OCPTOperator {
 
     ///
     /// Computes all optional object types per event type for a node.
-    /// Expects the optional event types to contain the divergent object types per event type.
+    /// Expects the optional event types of the leaves to contain their divergent object types.
     ///
     pub fn compute_opt<'a>(
         &'a self,
@@ -945,6 +945,25 @@ impl OCPTOperator {
             // exclusive choice operator as ancestor
             OCPTOperatorType::ExclusiveChoice => {
                 self.change_descendants_to_related(opt_ob_types_per_node, rel_ob_types_per_node);
+            }
+            // The body of a loop is executed at least once, whereas its redo parts may be skipped
+            // (OCPT semantics, ICPM 2024, Sec. III.B). Hence, only the redo parts are optional.
+            OCPTOperatorType::Loop(_) => {
+                if let Some(OCPTNode::Operator(body)) = self.children.first() {
+                    body.compute_opt(opt_ob_types_per_node, rel_ob_types_per_node);
+                }
+                self.children.iter().skip(1).for_each(|redo| {
+                    let mut uuids = vec![redo.get_uuid()];
+                    if let OCPTNode::Operator(op) = redo {
+                        uuids.extend(op.find_all_descendants_uuids());
+                    }
+                    uuids.into_iter().for_each(|uuid| {
+                        opt_ob_types_per_node
+                            .get_mut(uuid)
+                            .unwrap()
+                            .extend(rel_ob_types_per_node.get(uuid).unwrap().clone());
+                    });
+                });
             }
             OCPTOperatorType::IdentityRelation(_) => {
                 if let Some(OCPTNode::Operator(op)) = self.children.first() {
