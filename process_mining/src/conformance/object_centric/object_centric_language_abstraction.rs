@@ -104,11 +104,19 @@ impl OCLanguageAbstraction {
                     > = node_map.clone();
                     op.compute_leaf_def(&mut leaf_def_ob_types_per_node);
 
-                    // Recursively compute optionality
+                    // Recursively compute optionality, starting from the leaves' divergence
                     let mut optional_ev_type_per_ob_type: HashMap<
                         Uuid,
                         HashMap<&EventType, HashSet<&ObjectType>>,
-                    > = divergent_ev_type_per_ob_type.clone();
+                    > = node_map.clone();
+                    ocpt.find_all_leaves().into_iter().for_each(|leaf| {
+                        if let OCPTLeafLabel::Activity(leaf_label) = &leaf.activity_label {
+                            optional_ev_type_per_ob_type
+                                .entry(leaf.uuid)
+                                .or_default()
+                                .insert(leaf_label, leaf.divergent_ob_types.iter().collect());
+                        }
+                    });
                     op.compute_opt(
                         &mut optional_ev_type_per_ob_type,
                         &related_ev_type_per_ob_type,
@@ -371,7 +379,13 @@ impl OCLanguageAbstraction {
     /// require an object with more than one or with zero events of that activity.
     ///
     pub fn create_from_ocel(locel: &IndexLinkedOCEL) -> Self {
-        Self::create_from_ocel_with_identity_evaluation(locel).0
+        let (abstraction, identity_evaluation) =
+            Self::create_from_ocel_with_identity_evaluation(locel);
+        identity_evaluation
+            .unsupported
+            .iter()
+            .for_each(log_unsupported_identity_pattern);
+        abstraction
     }
 
     fn create_from_ocel_with_identity_evaluation(
@@ -543,6 +557,7 @@ impl OCLanguageAbstraction {
         let mut result = Self::default();
         let mut applicable_identity_patterns = HashSet::new();
         let mut violated_identity_patterns = HashSet::new();
+        let mut unsupported_identity_patterns = HashSet::new();
         let mut activity_event_counts: HashMap<EventType, usize> = HashMap::new();
         let mut related_activity_event_counts: HashMap<(EventType, ObjectType), usize> =
             HashMap::new();
@@ -607,6 +622,7 @@ impl OCLanguageAbstraction {
                 Self::create_from_ocel_with_identity_evaluation(locel);
 
             applicable_identity_patterns.extend(identity_evaluation.applicable.iter().cloned());
+            unsupported_identity_patterns.extend(identity_evaluation.unsupported);
             violated_identity_patterns.extend(
                 identity_evaluation
                     .applicable
@@ -664,6 +680,9 @@ impl OCLanguageAbstraction {
             }
         }
 
+        unsupported_identity_patterns
+            .difference(&applicable_identity_patterns)
+            .for_each(log_unsupported_identity_pattern);
         result.ident = applicable_identity_patterns
             .difference(&violated_identity_patterns)
             .cloned()
@@ -801,6 +820,17 @@ pub fn compute_log_identity_implications(
 struct LogIdentityEvaluation {
     applicable: HashSet<IdentityPattern>,
     satisfied: HashSet<IdentityPattern>,
+    unsupported: HashSet<IdentityPattern>,
+}
+
+/// Reports an identity pattern `(ot1, ot2, a, b)` that the log does not support. Such a pattern
+/// is not part of the log's identity patterns, i.e., it counts as not fulfilled.
+pub(crate) fn log_unsupported_identity_pattern(pattern: &IdentityPattern) {
+    let (ot1, ot2, a, b) = pattern;
+    log::info!(
+        "identity pattern {ot1} => {ot2} across ({a}, {b}) is not supported by the log; \
+         counted as not fulfilled"
+    );
 }
 
 fn compute_log_identity_evaluation(
@@ -825,25 +855,26 @@ fn compute_log_identity_evaluation(
             let activities = activities_for_type_pair(log_rel, ot1, ot2);
             for a in &activities {
                 for b in &activities {
-                    if a == b {
-                        continue;
-                    }
-
-                    let mut subrelations: Vec<(EventIndex, Vec<ObjectIndex>)> = Vec::new();
-                    if let Some(events) = events_by_type.get(a) {
-                        subrelations
-                            .extend(collect_event_objects_for_types(locel, events, ot1, ot2));
-                    }
-                    if let Some(events) = events_by_type.get(b) {
-                        subrelations
-                            .extend(collect_event_objects_for_types(locel, events, ot1, ot2));
-                    }
-
-                    if subrelations.is_empty() {
-                        continue;
-                    }
+                    // Patterns with a == b are intended: they require an `ot1` object to carry
+                    // the same `ot2` objects in all its `a`-events. Collecting the `a`-events
+                    // twice then does not change the outcome.
+                    let collect = |act: &EventType| {
+                        events_by_type
+                            .get(act)
+                            .map(|events| collect_event_objects_for_types(locel, events, ot1, ot2))
+                            .unwrap_or_default()
+                    };
+                    let a_subrelations = collect(a);
+                    let b_subrelations = collect(b);
 
                     let pattern = (ot1.clone(), ot2.clone(), a.clone(), b.clone());
+                    if !is_supported(locel, ot1, &a_subrelations, &b_subrelations) {
+                        result.unsupported.insert(pattern);
+                        continue;
+                    }
+
+                    let mut subrelations = a_subrelations;
+                    subrelations.extend(b_subrelations);
                     result.applicable.insert(pattern.clone());
                     if check_implication(locel, ot1, &subrelations) {
                         result.satisfied.insert(pattern);
@@ -913,6 +944,33 @@ fn collect_event_objects_for_types(
     result
 }
 
+/// An identity pattern `(ot1, ot2, a, b)` is supported by a log iff some object of type `ot1`
+/// occurs both in an `a`-event and in a `b`-event. A log that does not support a pattern cannot
+/// confirm it, so an unsupported pattern counts as not fulfilled.
+fn is_supported(
+    locel: &IndexLinkedOCEL,
+    ot1: &str,
+    a_subrelations: &[(EventIndex, Vec<ObjectIndex>)],
+    b_subrelations: &[(EventIndex, Vec<ObjectIndex>)],
+) -> bool {
+    let ot1_objects = |subrelations: &[(EventIndex, Vec<ObjectIndex>)]| {
+        subrelations
+            .iter()
+            .flat_map(|(_ev, objs)| objs.iter().copied())
+            .filter(|ob| locel.get_ob_type_of(ob) == ot1)
+            .collect::<HashSet<ObjectIndex>>()
+    };
+    !ot1_objects(a_subrelations).is_disjoint(&ot1_objects(b_subrelations))
+}
+
+/// Checks the identity implication `ot1 => ot2` object-wise: it holds iff every object of type
+/// `ot1` occurs, over all given events, together with exactly one distinct set of `ot1` and `ot2`
+/// objects. This is stricter than the set-wise reading (equal `ot1`-sets imply equal `ot2`-sets,
+/// BPM 2026 footprint, Def. 4), which also appears in the literature; the object-wise reading is
+/// the intended one here.
+///
+/// Events without objects of `ot1` are not considered: the empty set is not a valid identity for
+/// the implying type.
 fn check_implication(
     locel: &IndexLinkedOCEL,
     ot1: &str,
@@ -926,11 +984,6 @@ fn check_implication(
         }
     }
 
-    let max_all = object_hashes
-        .values()
-        .map(|hashes| hashes.len())
-        .max()
-        .unwrap_or(0);
     let mut max_ot1 = 0usize;
     for (ob, hashes) in &object_hashes {
         if locel.get_ob_type_of(ob) == ot1 {
@@ -938,9 +991,7 @@ fn check_implication(
         }
     }
 
-    let check1 = max_all == 1 && max_all > 0;
-    let check2 = max_ot1 == 1 && max_ot1 > 0;
-    check1 || check2
+    max_ot1 == 1
 }
 
 fn collect_tree_identity_patterns(
@@ -968,9 +1019,7 @@ fn collect_tree_identity_patterns(
 
                 for a in &activities {
                     for b in &activities {
-                        if a == b {
-                            continue;
-                        }
+                        // Patterns with a == b are intended (identity within repeated `a`-events).
                         for left in &rel.left {
                             for right in &rel.right {
                                 if !model_rel
