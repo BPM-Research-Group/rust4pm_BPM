@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::conformance::object_centric::object_centric_language_abstraction::{
-    invert_ob_type_map, IdentityPattern, OCLanguageAbstraction,
+    invert_ob_type_map, log_unsupported_identity_pattern, IdentityPattern, OCLanguageAbstraction,
 };
 use crate::core::event_data::object_centric::linked_ocel::IndexLinkedOCEL;
 use crate::core::process_models::object_centric::ocpt::object_centric_process_tree_struct::OCPT;
@@ -286,6 +286,16 @@ fn build_identity_patterns(
                     }
 
                     let key = (ot1.clone(), ot2.clone(), a.clone(), b.clone());
+                    // The log abstraction reports unsupported patterns among activities related to
+                    // `ot1` or `ot2` in the log; report the remaining ones here.
+                    let in_log = |act: &str| {
+                        log_rel
+                            .get(act)
+                            .is_some_and(|set| set.contains(ot1) || set.contains(ot2))
+                    };
+                    if !(in_log(a) && in_log(b)) {
+                        log_unsupported_identity_pattern(&key);
+                    }
                     log_values.push(!log_ident.contains(&key));
                     model_values.push(!model_ident.contains(&key));
                 }
@@ -322,4 +332,3 @@ fn related_in_any(
             .get(b)
             .is_some_and(|set| set.contains(ot1) && set.contains(ot2))
 }
-
