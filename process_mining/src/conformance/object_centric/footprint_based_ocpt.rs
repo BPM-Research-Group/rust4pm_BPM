@@ -271,9 +271,7 @@ fn build_identity_patterns(
 
     for a in total_activities {
         for b in total_activities {
-            if a == b {
-                continue;
-            }
+            // Patterns with a == b are intended: they cover identity across repeated `a`-events.
             for ot1 in object_types {
                 for ot2 in object_types {
                     if ot1 == ot2 {

@@ -847,10 +847,9 @@ fn compute_log_identity_evaluation(
             let activities = activities_for_type_pair(log_rel, ot1, ot2);
             for a in &activities {
                 for b in &activities {
-                    if a == b {
-                        continue;
-                    }
-
+                    // Patterns with a == b are intended: they require an `ot1` object to carry
+                    // the same `ot2` objects in all its `a`-events. Collecting the `a`-events
+                    // twice then does not change the outcome.
                     let collect = |act: &EventType| {
                         events_by_type
                             .get(act)
@@ -1012,9 +1011,7 @@ fn collect_tree_identity_patterns(
 
                 for a in &activities {
                     for b in &activities {
-                        if a == b {
-                            continue;
-                        }
+                        // Patterns with a == b are intended (identity within repeated `a`-events).
                         for left in &rel.left {
                             for right in &rel.right {
                                 if !model_rel
