@@ -818,16 +818,7 @@ impl OCPTOperator {
         });
 
         // Aggregate the children's results
-        let result: HashMap<&EventType, HashSet<&ObjectType>> = self
-            .children
-            .iter()
-            .flat_map(|child| {
-                rel_ob_types_per_node_ot
-                    .get(child.get_uuid())
-                    .unwrap()
-                    .clone()
-            })
-            .collect::<_>();
+        let result = self.aggregate_children_ob_types_per_event_type(rel_ob_types_per_node_ot);
 
         rel_ob_types_per_node_ot.insert(self.uuid, result);
     }
@@ -859,16 +850,20 @@ impl OCPTOperator {
     }
 
     ///
-    /// Aggregates the childrens object types per event types for a given node dictionary
+    /// Aggregates the childrens object types per event types for a given node dictionary.
+    /// Leaves with duplicate labels are treated as a single activity that may show the behaviour
+    /// of any of them (BPM 2026 footprint, Sec. 3.3), so their object types are united.
     ///
     pub fn aggregate_children_ob_types_per_event_type<'a>(
         &'a self,
         ob_types_per_node: &mut HashMap<Uuid, HashMap<&'a EventType, HashSet<&'a ObjectType>>>,
     ) -> HashMap<&'a EventType, HashSet<&'a ObjectType>> {
+        let mut result: HashMap<&'a EventType, HashSet<&'a ObjectType>> = HashMap::new();
         self.children
             .iter()
             .flat_map(|child| ob_types_per_node.get(child.get_uuid()).unwrap().clone())
-            .collect::<HashMap<_, _>>()
+            .for_each(|(ev_type, ob_types)| result.entry(ev_type).or_default().extend(ob_types));
+        result
     }
 
     ///
@@ -933,7 +928,7 @@ impl OCPTOperator {
 
     ///
     /// Computes all optional object types per event type for a node.
-    /// Expects the optional event types to contain the divergent object types per event type.
+    /// Expects the optional event types of the leaves to contain their divergent object types.
     ///
     pub fn compute_opt<'a>(
         &'a self,
@@ -945,6 +940,25 @@ impl OCPTOperator {
             // exclusive choice operator as ancestor
             OCPTOperatorType::ExclusiveChoice => {
                 self.change_descendants_to_related(opt_ob_types_per_node, rel_ob_types_per_node);
+            }
+            // The body of a loop is executed at least once, whereas its redo parts may be skipped
+            // (OCPT semantics, ICPM 2024, Sec. III.B). Hence, only the redo parts are optional.
+            OCPTOperatorType::Loop(_) => {
+                if let Some(OCPTNode::Operator(body)) = self.children.first() {
+                    body.compute_opt(opt_ob_types_per_node, rel_ob_types_per_node);
+                }
+                self.children.iter().skip(1).for_each(|redo| {
+                    let mut uuids = vec![redo.get_uuid()];
+                    if let OCPTNode::Operator(op) = redo {
+                        uuids.extend(op.find_all_descendants_uuids());
+                    }
+                    uuids.into_iter().for_each(|uuid| {
+                        opt_ob_types_per_node
+                            .get_mut(uuid)
+                            .unwrap()
+                            .extend(rel_ob_types_per_node.get(uuid).unwrap().clone());
+                    });
+                });
             }
             OCPTOperatorType::IdentityRelation(_) => {
                 if let Some(OCPTNode::Operator(op)) = self.children.first() {
@@ -1040,21 +1054,15 @@ impl OCPTOperator {
     }
 
     ///
-    /// Computes convergence by:
-    /// 1. Checking whether object types are deficient in the leaves or divergent
-    /// 2. Recursively checks for a given event type and object type whether:
-    ///    i. If an object type is convergent for all leaves of a sequence or parallel operator
-    ///    ii. If an object type is convergent for any leaf of a choice operator
-    ///    iii. If the object type is convergent for the first child of loop operator
-    /// 3. Checks for a leaf whether the object type is converging or optional, or if all other
-    ///    object types, which are related to the leaf, are either divergent or deficient
+    /// Computes convergence: an object type is convergent for an event type if any leaf with that
+    /// event type allows the object type to converge (BPM 2026 footprint, Sec. 3.3).
     ///
     pub fn compute_conv<'a>(
         &'a self,
         root_rel_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
-        root_opt_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
-        root_def_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
-        root_div_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
+        _root_opt_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
+        _root_def_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
+        _root_div_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
         root_conv_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
     ) -> HashMap<&'a EventType, HashSet<&'a ObjectType>> {
         let mut result: HashMap<&EventType, HashSet<&ObjectType>> = HashMap::new();
@@ -1062,63 +1070,14 @@ impl OCPTOperator {
             result.insert(rel_ev_type, HashSet::new());
         });
 
-        let mut candidates: HashSet<(&EventType, &ObjectType)> = HashSet::new();
-
         root_conv_ob_types
             .iter()
             .for_each(|(&ev_type, leaf_conv_ob_types)| {
-                leaf_conv_ob_types.iter().for_each(|leaf_conv_ob_type| {
-                    if root_def_ob_types
-                        .get(ev_type)
-                        .unwrap_or(&Default::default())
-                        .contains(leaf_conv_ob_type)
-                        || root_div_ob_types
-                            .get(ev_type)
-                            .unwrap_or(&Default::default())
-                            .contains(leaf_conv_ob_type)
-                    {
-                        result.entry(ev_type).or_default().insert(leaf_conv_ob_type);
-                    } else {
-                        candidates.insert((ev_type, leaf_conv_ob_type));
-                    }
-                })
+                result
+                    .entry(ev_type)
+                    .or_default()
+                    .extend(leaf_conv_ob_types.iter().copied());
             });
-
-        'outer_loop: for (ev_type, candidate_ob_type) in candidates {
-            let mut competitors: HashSet<&ObjectType> = root_rel_ob_types
-                .get(ev_type)
-                .unwrap_or(&Default::default())
-                .clone();
-            competitors = competitors
-                .difference(
-                    root_conv_ob_types
-                        .get(&ev_type)
-                        .unwrap_or(&Default::default()),
-                )
-                .copied()
-                .collect();
-            competitors = competitors
-                .difference(
-                    root_opt_ob_types
-                        .get(&ev_type)
-                        .unwrap_or(&Default::default()),
-                )
-                .copied()
-                .collect();
-            competitors.remove(&candidate_ob_type);
-
-            for competitor_ob_type in competitors {
-                if !self.check_conv_subroutine_for_competitor(
-                    candidate_ob_type,
-                    competitor_ob_type,
-                    root_opt_ob_types,
-                ) {
-                    continue 'outer_loop;
-                }
-            }
-
-            result.entry(ev_type).or_default().insert(candidate_ob_type);
-        }
 
         result
     }
@@ -1181,21 +1140,15 @@ impl OCPTOperator {
     }
 
     ///
-    /// Computes deficiency by:
-    /// 1. Checking whether object types are convergent in the leaves or optional
-    /// 2. Recursively checks for a given event type and object type whether:
-    ///    i. If an object type is divergent for all leaves of a sequence or parallel operator
-    ///    ii. If an object type is divergent for any leaf of a choice operator
-    ///    iii. If the object type is divergent for the first child of loop operator
-    /// 3. Checks for a leaf whether the object type is divergent or deficient, or if all other
-    ///    object types, which are related to the leaf, are either converging or optional
+    /// Computes deficiency: an object type is deficient for an event type if any leaf with that
+    /// event type allows the object type to be deficient (BPM 2026 footprint, Sec. 3.3).
     ///
     pub fn compute_def<'a>(
         &'a self,
         root_rel_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
-        root_opt_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
-        root_conv_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
-        root_div_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
+        _root_opt_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
+        _root_conv_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
+        _root_div_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
         root_def_ob_types: &HashMap<&'a EventType, HashSet<&'a ObjectType>>,
     ) -> HashMap<&'a EventType, HashSet<&'a ObjectType>> {
         let mut result: HashMap<&EventType, HashSet<&ObjectType>> = HashMap::new();
@@ -1203,63 +1156,14 @@ impl OCPTOperator {
             result.insert(rel_ev_type, HashSet::new());
         });
 
-        let mut candidates: HashSet<(&EventType, &ObjectType)> = HashSet::new();
-
         root_def_ob_types
             .iter()
-            .for_each(|(&ev_type, leaf_conv_ob_types)| {
-                leaf_conv_ob_types.iter().for_each(|leaf_conv_ob_type| {
-                    if root_conv_ob_types
-                        .get(ev_type)
-                        .unwrap_or(&Default::default())
-                        .contains(leaf_conv_ob_type)
-                        || root_opt_ob_types
-                            .get(ev_type)
-                            .unwrap_or(&Default::default())
-                            .contains(leaf_conv_ob_type)
-                    {
-                        result.entry(ev_type).or_default().insert(leaf_conv_ob_type);
-                    } else {
-                        candidates.insert((ev_type, leaf_conv_ob_type));
-                    }
-                })
+            .for_each(|(&ev_type, leaf_def_ob_types)| {
+                result
+                    .entry(ev_type)
+                    .or_default()
+                    .extend(leaf_def_ob_types.iter().copied());
             });
-
-        'outer_loop: for (ev_type, candidate_ob_type) in candidates {
-            let mut competitors: HashSet<&ObjectType> = root_rel_ob_types
-                .get(ev_type)
-                .unwrap_or(&Default::default())
-                .clone();
-            competitors = competitors
-                .difference(
-                    root_def_ob_types
-                        .get(&ev_type)
-                        .unwrap_or(&Default::default()),
-                )
-                .copied()
-                .collect();
-            competitors = competitors
-                .difference(
-                    root_div_ob_types
-                        .get(&ev_type)
-                        .unwrap_or(&Default::default()),
-                )
-                .copied()
-                .collect();
-            competitors.remove(&candidate_ob_type);
-
-            for competitor_ob_type in competitors {
-                if !self.check_def_subroutine_for_competitor(
-                    candidate_ob_type,
-                    competitor_ob_type,
-                    root_opt_ob_types,
-                ) {
-                    continue 'outer_loop;
-                }
-            }
-
-            result.entry(ev_type).or_default().insert(candidate_ob_type);
-        }
 
         result
     }

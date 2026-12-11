@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::conformance::object_centric::object_centric_language_abstraction::{
-    invert_ob_type_map, IdentityPattern, OCLanguageAbstraction,
+    invert_ob_type_map, log_unsupported_identity_pattern, IdentityPattern, OCLanguageAbstraction,
 };
 use crate::core::event_data::object_centric::linked_ocel::IndexLinkedOCEL;
 use crate::core::process_models::object_centric::ocpt::object_centric_process_tree_struct::OCPT;
@@ -166,12 +166,9 @@ fn build_pattern_universe(
     let mut object_types: Vec<ObjectType> = object_type_set.into_iter().collect();
     object_types.sort();
 
-    // NOTE: Python uses a concatenated list here, which can double-count activities.
-    // This deviates from the paper, which implies a set-based universe of patterns.
-    let mut total_activities: Vec<EventType> = Vec::new();
-    total_activities.extend(log_rel.keys().cloned());
-    total_activities.extend(model_rel.keys().cloned());
-    total_activities.sort();
+    // Multiplicity and identity patterns range over the set of activities of log and model
+    // (BPM 2026 footprint, Sec. 3.2), so activities occurring in both are counted once.
+    let total_activities = alphabet.clone();
 
     (alphabet, object_types, total_activities)
 }
@@ -274,9 +271,7 @@ fn build_identity_patterns(
 
     for a in total_activities {
         for b in total_activities {
-            if a == b {
-                continue;
-            }
+            // Patterns with a == b are intended: they cover identity across repeated `a`-events.
             for ot1 in object_types {
                 for ot2 in object_types {
                     if ot1 == ot2 {
@@ -289,6 +284,19 @@ fn build_identity_patterns(
                     }
 
                     let key = (ot1.clone(), ot2.clone(), a.clone(), b.clone());
+                    // The log abstraction reports unsupported patterns among activities related to
+                    // `ot1` or `ot2` in the log; report the remaining ones here.
+                    let in_log = |act: &str| {
+                        log_rel
+                            .get(act)
+                            .is_some_and(|set| set.contains(ot1) || set.contains(ot2))
+                    };
+                    if !(in_log(a) && in_log(b)) {
+                        log_unsupported_identity_pattern(&key);
+                    }
+                    // A pattern absent from the log's identity patterns counts as a violation,
+                    // also if it is vacuous in the log (e.g., `b` never occurs): the log does not
+                    // support it and hence cannot confirm it.
                     log_values.push(!log_ident.contains(&key));
                     model_values.push(!model_ident.contains(&key));
                 }
@@ -325,4 +333,3 @@ fn related_in_any(
             .get(b)
             .is_some_and(|set| set.contains(ot1) && set.contains(ot2))
 }
-

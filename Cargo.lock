@@ -2943,6 +2943,7 @@ dependencies = [
  "inventory",
  "itertools",
  "kuzu",
+ "log",
  "macros_process_mining",
  "nalgebra",
  "ordered-float",
