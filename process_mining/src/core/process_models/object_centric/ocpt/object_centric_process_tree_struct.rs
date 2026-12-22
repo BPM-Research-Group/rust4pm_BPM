@@ -761,7 +761,7 @@ impl OCPTOperator {
                 if other_skippable {
                     children_dfr.first().unwrap().0.iter().for_each(|start_ev| {
                         children_dfr.first().unwrap().1.iter().for_each(|end_ev| {
-                            directly_follow_ev_types.insert((start_ev, end_ev));
+                            directly_follow_ev_types.insert((end_ev, start_ev));
                         });
                     })
                 }
