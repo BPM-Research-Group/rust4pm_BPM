@@ -90,6 +90,13 @@ impl OCLanguageAbstraction {
                         &related_ev_type_per_ob_type,
                     );
 
+                    // Recursively compute leaf divergence
+                    let mut leaf_div_ob_types_per_node: HashMap<
+                        Uuid,
+                        HashMap<&EventType, HashSet<&ObjectType>>,
+                    > = node_map.clone();
+                    op.compute_leaf_div(&mut leaf_div_ob_types_per_node);
+
                     // Recursively compute leaf convergence
                     let mut leaf_conv_ob_types_per_node: HashMap<
                         Uuid,
@@ -156,7 +163,7 @@ impl OCLanguageAbstraction {
                                 op.get_directly_follows_relations(
                                     ob_type,
                                     &related_ev_type_per_ob_type,
-                                    &divergent_ev_type_per_ob_type,
+                                    &leaf_div_ob_types_per_node,
                                 ),
                             )
                         })
@@ -2103,6 +2110,108 @@ mod tests {
             1.0
         );
     }
+
+    /// Creates a leaf related to the object type `T`
+    fn leaf(activity: &str, divergent: bool) -> OCPTNode {
+        let mut leaf = OCPTNode::new_leaf(Some(activity.to_string()));
+        leaf.add_related_ob_type(&"T".to_string());
+        if divergent {
+            leaf.add_divergent_ob_type(&"T".to_string());
+        }
+        leaf
+    }
+
+    fn operator(operator_type: OCPTOperatorType, children: Vec<OCPTNode>) -> OCPTNode {
+        let mut op = OCPTNode::new_operator(operator_type);
+        children.into_iter().for_each(|child| op.add_child(child));
+        op
+    }
+
+    /// Creates a loop with a silent redo part
+    fn tau_loop(body: OCPTNode) -> OCPTNode {
+        operator(
+            OCPTOperatorType::Loop(None),
+            vec![body, OCPTNode::new_leaf(None)],
+        )
+    }
+
+    /// Asserts the directly-follows pairs (e.g., `"AB BC"`) and divergent activities for `T`
+    fn assert_dfr_and_div(root: OCPTNode, expected_dfr: &str, expected_div: &str) {
+        let abstraction = OCLanguageAbstraction::create_from_oc_process_tree(&OCPT::new(root));
+        let mut dfr: Vec<String> = abstraction.directly_follows_ev_types_per_ob_type["T"]
+            .iter()
+            .map(|(from, to)| format!("{from}{to}"))
+            .collect();
+        dfr.sort();
+        assert_eq!(dfr.join(" "), expected_dfr);
+        let mut div: Vec<String> = abstraction.divergent_ev_type_per_ob_type["T"]
+            .iter()
+            .cloned()
+            .collect();
+        div.sort();
+        assert_eq!(div.join(" "), expected_div);
+    }
+
+    #[test]
+    fn test_loop_after_divergent_leaves_keeps_sequence_order() {
+        assert_dfr_and_div(
+            operator(
+                OCPTOperatorType::Sequence,
+                vec![leaf("A", true), leaf("B", true), tau_loop(leaf("C", false))],
+            ),
+            "AA AB AC BA BB BC CC",
+            "A B C",
+        );
+    }
+
+    #[test]
+    fn test_sequence_of_loops_keeps_order() {
+        assert_dfr_and_div(
+            operator(
+                OCPTOperatorType::Sequence,
+                vec![tau_loop(leaf("A", false)), tau_loop(leaf("B", false))],
+            ),
+            "AA AB BB",
+            "A B",
+        );
+    }
+
+    #[test]
+    fn test_sequence_in_loop_keeps_order() {
+        assert_dfr_and_div(
+            tau_loop(operator(
+                OCPTOperatorType::Sequence,
+                vec![leaf("A", false), leaf("B", false), leaf("C", false)],
+            )),
+            "AB BC CA",
+            "A B C",
+        );
+    }
+
+    #[test]
+    fn test_choice_of_loops_stays_exclusive() {
+        assert_dfr_and_div(
+            operator(
+                OCPTOperatorType::ExclusiveChoice,
+                vec![tau_loop(leaf("A", false)), tau_loop(leaf("B", false))],
+            ),
+            "AA BB",
+            "A B",
+        );
+    }
+
+    #[test]
+    fn test_explicitly_divergent_leaves_are_unordered() {
+        assert_dfr_and_div(
+            operator(
+                OCPTOperatorType::Sequence,
+                vec![leaf("A", true), tau_loop(leaf("B", true))],
+            ),
+            "AA AB BA BB",
+            "A B",
+        );
+    }
+
     #[test]
     fn test_ocpt_and_ocel() {
         let ocpt: OCPT = serde_json::from_reader(

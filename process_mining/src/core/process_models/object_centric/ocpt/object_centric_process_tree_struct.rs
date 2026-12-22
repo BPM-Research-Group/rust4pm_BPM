@@ -992,6 +992,39 @@ impl OCPTOperator {
     }
 
     ///
+    /// Computes divergence based on the divergence of the [`OCPTLeaf`]. In contrast to
+    /// [`Self::compute_div`], loops do not add divergence: repeating an activity does not remove
+    /// the order imposed by the control flow.
+    ///
+    pub fn compute_leaf_div<'a>(
+        &'a self,
+        leaf_div_ob_types_per_node: &mut HashMap<
+            Uuid,
+            HashMap<&'a EventType, HashSet<&'a ObjectType>>,
+        >,
+    ) {
+        // Recursively aggregates the divergent object types of all leaves
+        self.children.iter().for_each(|child| match child {
+            OCPTNode::Operator(op) => {
+                op.compute_leaf_div(leaf_div_ob_types_per_node);
+            }
+            OCPTNode::Leaf(leaf) => match &leaf.activity_label {
+                OCPTLeafLabel::Activity(leaf_label) => {
+                    leaf_div_ob_types_per_node
+                        .entry(leaf.uuid)
+                        .or_default()
+                        .insert(leaf_label, leaf.divergent_ob_types.iter().collect());
+                }
+                OCPTLeafLabel::Tau => {}
+            },
+        });
+
+        let result = self.aggregate_children_ob_types_per_event_type(leaf_div_ob_types_per_node);
+
+        leaf_div_ob_types_per_node.insert(self.uuid, result);
+    }
+
+    ///
     /// Computes convergence based on the convergence of the [`OCPTLeaf`]
     ///
     pub fn compute_leaf_conv<'a>(
