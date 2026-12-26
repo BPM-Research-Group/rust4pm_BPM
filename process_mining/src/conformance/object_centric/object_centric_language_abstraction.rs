@@ -1,5 +1,5 @@
 //! Object-centric OCEL and OCPT Abstraction for Conformance Checking
-use itertools::MultiUnzip;
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -564,7 +564,6 @@ impl OCLanguageAbstraction {
         let mut result = Self::default();
         let mut applicable_identity_patterns = HashSet::new();
         let mut violated_identity_patterns = HashSet::new();
-        let mut unsupported_identity_patterns = HashSet::new();
         let mut activity_event_counts: HashMap<EventType, usize> = HashMap::new();
         let mut related_activity_event_counts: HashMap<(EventType, ObjectType), usize> =
             HashMap::new();
@@ -629,7 +628,6 @@ impl OCLanguageAbstraction {
                 Self::create_from_ocel_with_identity_evaluation(locel);
 
             applicable_identity_patterns.extend(identity_evaluation.applicable.iter().cloned());
-            unsupported_identity_patterns.extend(identity_evaluation.unsupported);
             violated_identity_patterns.extend(
                 identity_evaluation
                     .applicable
@@ -687,13 +685,25 @@ impl OCLanguageAbstraction {
             }
         }
 
-        unsupported_identity_patterns
-            .difference(&applicable_identity_patterns)
-            .for_each(log_unsupported_identity_pattern);
-        result.ident = applicable_identity_patterns
-            .difference(&violated_identity_patterns)
-            .cloned()
-            .collect();
+        // Consider all activity pairs of the collection, as a pair may not co-occur in any case
+        let related = invert_ob_type_map(&result.related_ev_type_per_ob_type);
+        for (ot1, ot2) in result
+            .related_ev_type_per_ob_type
+            .keys()
+            .tuple_combinations()
+            .flat_map(|(ot1, ot2)| [(ot1, ot2), (ot2, ot1)])
+        {
+            let activities = activities_for_type_pair(&related, ot1, ot2);
+            for (a, b) in activities.iter().cartesian_product(&activities) {
+                let pattern = (ot1.clone(), ot2.clone(), a.clone(), b.clone());
+                if !applicable_identity_patterns.contains(&pattern) {
+                    log_unsupported_identity_pattern(&pattern);
+                }
+                if !violated_identity_patterns.contains(&pattern) {
+                    result.ident.insert(pattern);
+                }
+            }
+        }
         result
     }
 
@@ -830,13 +840,13 @@ struct LogIdentityEvaluation {
     unsupported: HashSet<IdentityPattern>,
 }
 
-/// Reports an identity pattern `(ot1, ot2, a, b)` that the log does not support. Such a pattern
-/// is not part of the log's identity patterns, i.e., it counts as not fulfilled.
+/// Reports an identity pattern `(ot1, ot2, a, b)` that the log does not support. Without
+/// evidence, there is no conflict: such a pattern does not count as violated.
 pub(crate) fn log_unsupported_identity_pattern(pattern: &IdentityPattern) {
     let (ot1, ot2, a, b) = pattern;
     log::info!(
         "identity pattern {ot1} => {ot2} across ({a}, {b}) is not supported by the log; \
-         counted as not fulfilled"
+         not counted as violated"
     );
 }
 
@@ -876,7 +886,8 @@ fn compute_log_identity_evaluation(
 
                     let pattern = (ot1.clone(), ot2.clone(), a.clone(), b.clone());
                     if !is_supported(locel, ot1, &a_subrelations, &b_subrelations) {
-                        result.unsupported.insert(pattern);
+                        result.unsupported.insert(pattern.clone());
+                        result.satisfied.insert(pattern);
                         continue;
                     }
 
@@ -953,7 +964,7 @@ fn collect_event_objects_for_types(
 
 /// An identity pattern `(ot1, ot2, a, b)` is supported by a log iff some object of type `ot1`
 /// occurs both in an `a`-event and in a `b`-event. A log that does not support a pattern cannot
-/// confirm it, so an unsupported pattern counts as not fulfilled.
+/// show a conflict, so an unsupported pattern does not count as violated.
 fn is_supported(
     locel: &IndexLinkedOCEL,
     ot1: &str,
@@ -2210,6 +2221,101 @@ mod tests {
             "AA AB BA BB",
             "A B",
         );
+    }
+
+    /// `Sync(m, pr)` over `Sequence(create, ExclusiveChoice(approve, delegate))`
+    fn create_sync_choice_tree() -> OCPT {
+        let leaf = |activity: &str, ob_types: &[&str]| {
+            let mut leaf = OCPTNode::new_leaf(Some(activity.to_string()));
+            for ob_type in ob_types {
+                leaf.add_related_ob_type(&ob_type.to_string());
+            }
+            leaf
+        };
+        let mut create = leaf("create", &["pr", "m", "b"]);
+        create.add_divergent_ob_type(&"b".to_string());
+        let choice = operator(
+            OCPTOperatorType::ExclusiveChoice,
+            vec![
+                leaf("approve", &["pr", "m"]),
+                leaf("delegate", &["pr", "m"]),
+            ],
+        );
+        OCPT::new(operator(
+            OCPTOperatorType::IdentityRelation(IdentityRelation {
+                left: vec!["m".to_string()],
+                right: vec!["pr".to_string()],
+                kind: IdentityRelationKind::Sync,
+            }),
+            vec![operator(OCPTOperatorType::Sequence, vec![create, choice])],
+        ))
+    }
+
+    /// Asserts identity fitness and precision against [`create_sync_choice_tree`]
+    fn assert_identity_scores(log: &OCLanguageAbstraction, fitness: f64, precision: f64) {
+        let model = OCLanguageAbstraction::create_from_oc_process_tree(&create_sync_choice_tree());
+        let scores = compute_footprint_conformance_abstractions(log, &model);
+        assert_eq!(
+            (scores.identity_fitness, scores.identity_precision),
+            (fitness, precision)
+        );
+    }
+
+    #[test]
+    fn test_identity_without_evidence_across_choice_is_no_violation() {
+        let log = linked(ocel!(
+            events:
+            ("create", ["pr:1", "m:1", "b:1"]),
+            ("approve", ["pr:1", "m:1"]),
+            ("create", ["pr:2", "m:2", "b:1"]),
+            ("delegate", ["pr:2", "m:2"]),
+            o2o:
+        ));
+        // Only `b => pr` and `b => m` are violated in the log; the model allows both.
+        assert_identity_scores(&OCLanguageAbstraction::create_from_ocel(&log), 1.0, 0.5);
+    }
+
+    #[test]
+    fn test_identity_conflict_within_choice_branch_is_violation() {
+        let log = linked(ocel!(
+            events:
+            ("create", ["pr:1", "m:1", "b:1"]),
+            ("approve", ["pr:1", "m:2"]),
+            ("create", ["pr:2", "m:2", "b:1"]),
+            ("delegate", ["pr:2", "m:2"]),
+            o2o:
+        ));
+        // `pr:1` conflicts across create/approve, `m:2` also across approve/delegate.
+        assert_identity_scores(&OCLanguageAbstraction::create_from_ocel(&log), 0.25, 0.5);
+    }
+
+    #[test]
+    fn test_identity_of_activity_missing_in_log_is_no_violation() {
+        let log = linked(ocel!(
+            events:
+            ("create", ["pr:1", "m:1", "b:1"]),
+            ("approve", ["pr:1", "m:1"]),
+            o2o:
+        ));
+        assert_identity_scores(&OCLanguageAbstraction::create_from_ocel(&log), 1.0, 0.0);
+    }
+
+    #[test]
+    fn test_collection_identity_without_evidence_is_no_violation() {
+        let approved = linked(ocel!(
+            events:
+            ("create", ["pr:1", "m:1", "b:1"]),
+            ("approve", ["pr:1", "m:1"]),
+            o2o:
+        ));
+        let delegated = linked(ocel!(
+            events:
+            ("create", ["pr:2", "m:2", "b:1"]),
+            ("delegate", ["pr:2", "m:2"]),
+            o2o:
+        ));
+        let log = OCLanguageAbstraction::create_from_ocels([&approved, &delegated]);
+        assert_identity_scores(&log, 1.0, 0.0);
     }
 
     #[test]
