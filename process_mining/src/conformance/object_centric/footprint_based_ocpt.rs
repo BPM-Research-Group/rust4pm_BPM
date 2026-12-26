@@ -291,13 +291,13 @@ fn build_identity_patterns(
                             .get(act)
                             .is_some_and(|set| set.contains(ot1) || set.contains(ot2))
                     };
-                    if !(in_log(a) && in_log(b)) {
+                    let evaluated = in_log(a) && in_log(b);
+                    if !evaluated {
                         log_unsupported_identity_pattern(&key);
                     }
-                    // A pattern absent from the log's identity patterns counts as a violation,
-                    // also if it is vacuous in the log (e.g., `b` never occurs): the log does not
-                    // support it and hence cannot confirm it.
-                    log_values.push(!log_ident.contains(&key));
+                    // Only a conflict observed in the log counts as a violation. A pattern without
+                    // evidence (e.g., `a` and `b` are exclusive, or `b` never occurs) does not.
+                    log_values.push(evaluated && !log_ident.contains(&key));
                     model_values.push(!model_ident.contains(&key));
                 }
             }
